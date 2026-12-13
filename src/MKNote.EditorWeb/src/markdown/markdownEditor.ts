@@ -1,5 +1,5 @@
 import { EditorState, RangeSetBuilder, Compartment } from '@codemirror/state';
-import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, WidgetType, keymap, lineNumbers } from '@codemirror/view';
+import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, WidgetType, keymap } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, undo, redo } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
@@ -12,6 +12,7 @@ import katex from 'katex';
 import mermaid from 'mermaid';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
+import { collectMdVisualLines, createMdVisualLineNumbersExtension, jumpToMdVisualLine } from './mdVisualLineNumbers';
 
 export type MdViewMode = 'live' | 'split' | 'reading';
 
@@ -377,7 +378,6 @@ export class MarkdownEditorController {
   private mdShortcutMap = new Map<string, string>();
   private knownTitles: string[] = [];
   private keyBuffer = '';
-  private lastCursorLine = -1;
   private clipboardCache = '';
   private vimExtensionsRegistered = false;
   private debounceTimer: number | null = null;
@@ -620,7 +620,26 @@ export class MarkdownEditorController {
       });
     } catch { }
 
-    // 4. 完备 Ex 命令（保存、退出、标签页、分屏、帮助、清除高亮、跳转历史）
+    // 4. 完备 Ex 命令（行号视觉跳转、保存、退出、标签页、分屏、帮助、清除高亮、跳转历史）
+    try {
+      Vim.defineEx('move', 'm', (_cm, params) => {
+        if (!this.view) return;
+        const raw = (params.input || '').trim();
+        const snap = collectMdVisualLines(this.view);
+        let targetVisual = (params.line ?? 0) + 1;
+        if (raw === '$') {
+          targetVisual = snap.all.length;
+        } else if (/^\d+$/.test(raw)) {
+          targetVisual = parseInt(raw, 10);
+        } else if (/^([+-])(\d*)$/.test(raw)) {
+          const m = /^([+-])(\d*)$/.exec(raw)!;
+          const delta = m[2] ? parseInt(m[2], 10) : 1;
+          targetVisual = snap.curVisualNo + (m[1] === '+' ? delta : -delta);
+        }
+        const res = jumpToMdVisualLine(this.view, targetVisual);
+        this.vimCallbacks.onStatusFeedback(`已跳转至第 ${res.lineNo} / ${res.total} 行`);
+      });
+    } catch { }
     Vim.defineEx('write', 'w', () => {
       hostBridge.postEvent('doc.forceSaveRequested');
       this.vimCallbacks.onStatusFeedback(':w 已写入并创建本地版本快照');
@@ -792,15 +811,10 @@ export class MarkdownEditorController {
 
   private buildGutterExtension() {
     if (this.vimConfig.enabled && this.vimConfig.relativeLineNumbers) {
-      return lineNumbers({
-        formatNumber: (lineNo, state) => {
-          const cur = state.doc.lineAt(state.selection.main.head).number;
-          return lineNo === cur ? String(lineNo) : String(Math.abs(lineNo - cur));
-        }
-      });
+      return createMdVisualLineNumbersExtension(true);
     }
     if (this.showLineNumbers) {
-      return lineNumbers();
+      return createMdVisualLineNumbersExtension(false);
     }
     return [];
   }
@@ -900,16 +914,6 @@ export class MarkdownEditorController {
             }
           } else if (u.selectionSet) {
             this.scheduleStatsEmit(u.state);
-          }
-
-          if (u.selectionSet && this.vimConfig.enabled && this.vimConfig.relativeLineNumbers) {
-            const curLine = u.state.doc.lineAt(u.state.selection.main.head).number;
-            if (curLine !== this.lastCursorLine) {
-              this.lastCursorLine = curLine;
-              queueMicrotask(() => {
-                this.view?.dispatch({ effects: this.gutterCompartment.reconfigure(this.buildGutterExtension()) });
-              });
-            }
           }
         })
       ]

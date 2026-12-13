@@ -905,6 +905,35 @@ body.theme-dark.bg-paper {
   font-family: var(--doc-mono);
   font-size: 12px;
 }
+.cm-visual-lineNumbers .cm-gutterElement {
+  padding: 0 !important;
+  min-width: 42px;
+}
+.cm-vline-group {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+.cm-vline-num {
+  padding: 0 8px 0 6px;
+  text-align: right;
+  cursor: pointer;
+  opacity: 0.72;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  transition: color 120ms ease, opacity 120ms ease;
+}
+.cm-vline-num:hover {
+  opacity: 1;
+  color: var(--doc-fg);
+}
+.cm-vline-num.active {
+  color: var(--doc-accent);
+  font-weight: 700;
+  opacity: 1;
+}
 .ProseMirror.vim-normal-mode {
   caret-color: #2b88d8;
 }

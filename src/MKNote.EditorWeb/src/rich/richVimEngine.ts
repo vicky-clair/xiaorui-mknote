@@ -2341,6 +2341,13 @@ export class RichVimEngine {
       const delFrom = s > 0 && lines[s - 1].nodePos === first.nodePos ? first.from - 1 : first.from;
       const delTo = e < lines.length - 1 && lines[e + 1].nodePos === last.nodePos && delFrom === first.from ? last.to + 1 : last.to;
       editor.chain().focus().deleteRange({ from: delFrom, to: delTo }).run();
+    } else if (!first.isFullBlock || !last.isFullBlock) {
+      // 折行段落内的局部视觉行删除：精确删除所选视觉行字符区间
+      const delFrom = first.from;
+      const delTo = last.to;
+      if (delTo > delFrom) {
+        editor.chain().focus().deleteRange({ from: delFrom, to: delTo }).run();
+      }
     } else {
       editor.chain().focus().deleteRange({ from: first.nodePos, to: last.nodeEnd }).run();
     }
