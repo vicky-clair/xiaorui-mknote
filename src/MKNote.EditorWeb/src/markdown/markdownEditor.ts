@@ -480,15 +480,6 @@ export class MarkdownEditorController {
         this.execMdAction(action);
       }
     }, true);
-
-    // 聚焦编辑器时同步系统剪贴板文本至缓存，供 Vim "+p / "*p 使用
-    this.cmHost.addEventListener('focusin', () => {
-      if (this.vimConfig.enabled && navigator.clipboard?.readText) {
-        navigator.clipboard.readText().then((t) => {
-          if (typeof t === 'string') this.clipboardCache = t;
-        }).catch(() => {});
-      }
-    });
   }
 
   private registerVimExCommands(): void {

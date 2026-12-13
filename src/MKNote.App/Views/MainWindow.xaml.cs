@@ -432,6 +432,19 @@ public sealed partial class MainWindow : Window
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += OnWebResourceRequested;
         core.WebMessageReceived += OnWebMessageReceived;
+        core.PermissionRequested += (_, args) =>
+        {
+            if (args.PermissionKind == CoreWebView2PermissionKind.ClipboardRead &&
+                Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&
+                uri.Host.Equals("appassets.mknote.local", StringComparison.OrdinalIgnoreCase))
+            {
+                args.State = CoreWebView2PermissionState.Allow;
+            }
+            else
+            {
+                args.State = CoreWebView2PermissionState.Deny;
+            }
+        };
         core.NewWindowRequested += (s, args) =>
         {
             args.Handled = true;
