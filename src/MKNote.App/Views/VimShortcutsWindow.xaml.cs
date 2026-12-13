@@ -34,17 +34,19 @@ public sealed partial class VimShortcutsWindow : Window
     private readonly Func<bool, List<VimKeyMapping>, Task> _onApply;
     private List<VimShortcutRow> _allRows = [];
 
-    public VimShortcutsWindow(AppSettings settings, ElementTheme theme, Func<bool, List<VimKeyMapping>, Task> onApply)
+    public VimShortcutsWindow(AppSettings settings, ElementTheme theme, Func<bool, List<VimKeyMapping>, Task> onApply, string? initialQuery = null)
     {
         InitializeComponent();
         _onApply = onApply;
 
-        AppWindow.Resize(new SizeInt32(840, 660));
+        AppWindow.Resize(new SizeInt32(880, 680));
         if (App.AppIconPath is not null) AppWindow.SetIcon(App.AppIconPath);
         SystemBackdrop = new MicaBackdrop();
         RootGrid.RequestedTheme = theme;
 
         VimEnableToggle.IsOn = settings.EnableVimMode;
+        if (!string.IsNullOrWhiteSpace(initialQuery) && FilterBox is not null)
+            FilterBox.Text = initialQuery.Trim();
         LoadRows(VimShortcutCatalog.MergeWithSaved(settings.CustomVimMappings));
     }
 

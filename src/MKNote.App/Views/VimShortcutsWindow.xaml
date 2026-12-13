@@ -42,9 +42,14 @@
                 <ComboBoxItem Content="全部分类" />
                 <ComboBoxItem Content="模式切换" />
                 <ComboBoxItem Content="光标移动" />
+                <ComboBoxItem Content="插入模式" />
                 <ComboBoxItem Content="编辑与删除" />
+                <ComboBoxItem Content="可视选择" />
                 <ComboBoxItem Content="复制与撤销" />
+                <ComboBoxItem Content="寄存器与标记" />
+                <ComboBoxItem Content="宏与缩进" />
                 <ComboBoxItem Content="命令与搜索" />
+                <ComboBoxItem Content="标签与行号" />
                 <ComboBoxItem Content="固定全局快捷键" />
                 <ComboBoxItem Content="自定义映射" />
             </ComboBox>

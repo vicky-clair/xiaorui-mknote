@@ -17,6 +17,8 @@ import TextAlign from '@tiptap/extension-text-align';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
 import type { VimStatusCallbacks } from '../markdown/markdownEditor';
+import { RichLineNumberGutter } from './richLineNumbers';
+import { RichVimEngine } from './richVimEngine';
 
 /**
  * 扩展 TipTap TextStyle，支持富文本选区的行内字体（fontFamily）与字号（fontSize）设置。
@@ -45,28 +47,28 @@ export interface EditorFontChangeCallback {
   (fontFamily?: string, fontSize?: number): void;
 }
 
+export interface LineNumberChangeCallback {
+  (showLineNumbers: boolean, relativeLineNumbers: boolean): void;
+}
+
 /**
  * 富文本编辑器控制器（基于 TipTap 2 / ProseMirror）：
  * 支持系统字体与字号局部/全局设置、待办复选框自动规范化与交互、图片左右光标辅助条、
- * 表格编辑、查找替换、行级文本处理、以及可选的 Vim 键盘操作层。
+ * 独立文档行号槽（绝对/相对行号）、表格编辑、查找替换、行级文本处理、以及完整 Vim 引擎。
  */
 export class RichTextEditorController {
   private editor: Editor | null = null;
   private noteId = '';
   private vimEnabled = false;
-  private vimJkEscape = true;
-  private vimInsertEscapeSeq = 'jk';
-  private vimNormalRemaps = new Map<string, string>();
-  private vimMode: 'normal' | 'insert' | 'visual' = 'normal';
-  private pendingOp = '';
-  private yankBuffer = '';
-  private lastSearchQuery = '';
-  private lastKey = '';
-  private lastKeyTime = 0;
+  private showLineNumbers = false;
+  private relativeLineNumbers = false;
   private debounceTimer: number | null = null;
   private statsTimer: number | null = null;
   private suppressEmit = false;
 
+  private readonly containerEl = document.getElementById('rich-container')!;
+  private readonly wrapEl = document.getElementById('rich-editor-wrap')!;
+  private readonly gutterEl = document.getElementById('rich-line-gutter')!;
   private readonly hostEl = document.getElementById('rich-editor')!;
   private readonly toolbarEl = document.getElementById('rich-toolbar')!;
   private readonly moreMenuEl = document.getElementById('rich-more-menu')!;
@@ -76,6 +78,8 @@ export class RichTextEditorController {
   private readonly replaceInput = document.getElementById('rich-replace-input') as HTMLInputElement;
   private readonly findStatus = document.getElementById('rich-find-status')!;
   private readonly cmdInput = document.getElementById('vim-cmdline-input') as HTMLInputElement;
+  private readonly lineGutter: RichLineNumberGutter;
+  private readonly vimEngine: RichVimEngine;
   private imgActionBar: HTMLDivElement | null = null;
   private activeImgPos: number | null = null;
 
@@ -83,14 +87,29 @@ export class RichTextEditorController {
   private defaultFontSize = 15;
 
   constructor(
-    private readonly vimCallbacks: VimStatusCallbacks,
-    private readonly onDefaultFontChanged?: EditorFontChangeCallback
+    vimCallbacks: VimStatusCallbacks,
+    private readonly onDefaultFontChanged?: EditorFontChangeCallback,
+    private readonly onLineNumberChanged?: LineNumberChangeCallback
   ) {
+    this.lineGutter = new RichLineNumberGutter(this.containerEl, this.wrapEl, this.gutterEl, this.hostEl);
+    this.vimEngine = new RichVimEngine(
+      () => this.editor,
+      this.hostEl,
+      this.containerEl,
+      this.cmdInput,
+      vimCallbacks,
+      {
+        getShowLineNumbers: () => this.showLineNumbers,
+        getRelativeLineNumbers: () => this.relativeLineNumbers,
+        setLineNumbers: (show, relative, notifyHost) => {
+          this.setLineNumbers(show, relative);
+          if (notifyHost) this.onLineNumberChanged?.(show, relative);
+        }
+      }
+    );
     this.wireToolbar();
     this.wireFindReplaceBar();
     this.wirePasteHandler();
-    this.wireRichVimLayer();
-    this.wireVimCmdLine();
     this.createImageActionBar();
   }
 
@@ -98,34 +117,27 @@ export class RichTextEditorController {
   setDefaultFontState(primaryFont: string, fontSize: number): void {
     if (primaryFont) this.defaultFontPrimary = primaryFont;
     if (fontSize > 0) this.defaultFontSize = fontSize;
+    if (this.editor) this.lineGutter.scheduleRender(this.editor);
   }
 
-  setVimConfig(enabled: boolean, jkEscape: boolean, customMappings?: { id?: string; mode: string; lhs: string; rhs: string }[]): void {
+  /** 设置富文本编辑器的文档行号显示（独立开关 + Vim 相对行号）。 */
+  setLineNumbers(showLineNumbers: boolean, relativeLineNumbers: boolean): void {
+    this.showLineNumbers = showLineNumbers;
+    this.relativeLineNumbers = relativeLineNumbers;
+    const effectiveRelative = this.vimEnabled && this.relativeLineNumbers;
+    this.lineGutter.setConfig(this.showLineNumbers, effectiveRelative, this.editor);
+  }
+
+  setVimConfig(
+    enabled: boolean,
+    jkEscape: boolean,
+    relativeLineNumbers: boolean,
+    customMappings?: { id?: string; mode: string; lhs: string; rhs: string }[]
+  ): void {
     this.vimEnabled = enabled;
-    this.vimJkEscape = jkEscape;
-    this.vimInsertEscapeSeq = 'jk';
-    this.vimNormalRemaps.clear();
-
-    for (const m of customMappings || []) {
-      if (m.mode === 'insert' && m.rhs === '<Esc>' && m.lhs.length === 2) {
-        this.vimInsertEscapeSeq = m.lhs;
-      } else if (m.mode === 'normal' && m.lhs && m.rhs) {
-        this.vimNormalRemaps.set(m.lhs, m.rhs);
-      }
-    }
-
-    this.pendingOp = '';
-    this.vimMode = enabled ? 'normal' : 'insert';
-    this.syncRichVimVisual();
-  }
-
-  private syncRichVimVisual(): void {
-    const pm = this.hostEl.querySelector('.ProseMirror');
-    pm?.classList.toggle('vim-normal-mode', this.vimEnabled && this.vimMode === 'normal');
-    if (this.vimEnabled) {
-      this.vimCallbacks.onModeChanged(this.vimMode);
-      this.vimCallbacks.onKeyBufferChanged(this.pendingOp);
-    }
+    this.relativeLineNumbers = relativeLineNumbers;
+    this.vimEngine.setConfig(enabled, jkEscape, customMappings);
+    this.setLineNumbers(this.showLineNumbers, this.relativeLineNumbers);
   }
 
   private ensureEditor(): Editor {
@@ -156,11 +168,13 @@ export class RichTextEditorController {
         const plain = editor.getText({ blockSeparator: '\n' });
         this.scheduleEmit(editor.getHTML(), plain);
         this.scheduleStatsEmit(editor);
+        this.lineGutter.scheduleRender(editor);
       },
       onSelectionUpdate: ({ editor }) => {
         this.checkSelectedImage(editor);
         this.syncToolbarActiveStates(editor);
         this.scheduleStatsEmit(editor);
+        this.lineGutter.scheduleRender(editor);
       }
     });
     return this.editor;
@@ -287,354 +301,6 @@ export class RichTextEditorController {
     this.imgActionBar?.classList.add('hidden');
   }
 
-  private wireVimCmdLine(): void {
-    this.cmdInput?.addEventListener('keydown', (e) => {
-      if (!this.vimEnabled || this.hostEl.closest('#rich-container')?.classList.contains('hidden')) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        this.closeCmdLine();
-        return;
-      }
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const raw = this.cmdInput.value.trim();
-        this.closeCmdLine();
-        this.executeRichExOrSearch(raw);
-      }
-    });
-  }
-
-  private openCmdLine(prefix: ':' | '/'): void {
-    this.cmdInput.value = prefix;
-    this.cmdInput.classList.remove('hidden');
-    this.cmdInput.focus();
-    this.cmdInput.setSelectionRange(1, 1);
-  }
-
-  private closeCmdLine(): void {
-    this.cmdInput.value = '';
-    this.cmdInput.classList.add('hidden');
-    this.editor?.commands.focus();
-  }
-
-  private executeRichExOrSearch(cmd: string): void {
-    if (!cmd) return;
-    if (cmd.startsWith(':')) {
-      const ex = cmd.slice(1).trim().toLowerCase();
-      if (ex === 'w' || ex === 'write' || ex === 'wq') {
-        hostBridge.postEvent('doc.forceSaveRequested');
-        this.vimCallbacks.onStatusFeedback(`:${ex} 已保存本地版本快照`);
-      } else if (ex === 'noh' || ex === 'nohlsearch') {
-        this.lastSearchQuery = '';
-        window.getSelection()?.collapseToEnd();
-        this.vimCallbacks.onStatusFeedback(':noh 已清除搜索高亮');
-      } else {
-        this.vimCallbacks.onStatusFeedback(`未知命令 ${cmd}（支持 :w / :noh / /搜索）`);
-      }
-    } else if (cmd.startsWith('/')) {
-      const q = cmd.slice(1);
-      if (q) {
-        this.lastSearchQuery = q;
-        const found = (window as any).find?.(q, false, false, true);
-        this.vimCallbacks.onStatusFeedback(found ? `/${q} 已定位匹配项 (按 n 下一个)` : `/${q} 未找到匹配项`);
-      }
-    }
-  }
-
-  private wireRichVimLayer(): void {
-    this.hostEl.addEventListener('keydown', (e) => {
-      if (!this.vimEnabled || !this.editor) return;
-
-      if (this.vimMode === 'insert') {
-        if (e.isComposing) return;
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          this.vimMode = 'normal';
-          this.pendingOp = '';
-          this.syncRichVimVisual();
-          return;
-        }
-        const esc1 = this.vimInsertEscapeSeq[0];
-        const esc2 = this.vimInsertEscapeSeq[1];
-        if (this.vimJkEscape && e.key === esc2 && this.lastKey === esc1 && Date.now() - this.lastKeyTime < 260) {
-          e.preventDefault();
-          const { from } = this.editor.state.selection;
-          if (from > 1) this.editor.chain().focus().deleteRange({ from: from - 1, to: from }).run();
-          this.vimMode = 'normal';
-          this.pendingOp = '';
-          this.lastKey = '';
-          this.syncRichVimVisual();
-          return;
-        }
-        this.lastKey = e.key;
-        this.lastKeyTime = Date.now();
-        return;
-      }
-
-      // NORMAL / VISUAL mode in Rich Text Editor
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
-          e.preventDefault();
-          this.editor.chain().focus().redo().run();
-          this.vimCallbacks.onStatusFeedback('Ctrl+R 重做');
-        }
-        return;
-      }
-
-      if (e.key === 'Delete' || e.key === 'Backspace') return;
-
-      const sel = window.getSelection();
-      const action = this.vimMode === 'visual' ? 'extend' : 'move';
-      const moveSel = (dir: 'forward' | 'backward', gran: 'character' | 'line' | 'word' | 'lineboundary') => {
-        (sel as any)?.modify?.(action, dir, gran);
-      };
-
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        this.vimMode = 'normal';
-        this.pendingOp = '';
-        this.syncRichVimVisual();
-        return;
-      }
-
-      // Handle multi-key sequences: dd, dw, cc, ciw, yy, gg, f{char}
-      if (this.pendingOp) {
-        e.preventDefault();
-        if (this.pendingOp === 'f') {
-          const targetChar = e.key;
-          this.pendingOp = '';
-          this.vimCallbacks.onKeyBufferChanged('');
-          const { $from } = this.editor.state.selection;
-          const textAfter = $from.parent.textContent.slice($from.parentOffset + 1);
-          const idx = textAfter.indexOf(targetChar);
-          if (idx >= 0) {
-            const targetPos = $from.pos + 1 + idx;
-            this.editor.chain().focus().setTextSelection(targetPos).run();
-          }
-          return;
-        }
-
-        if (this.pendingOp === 'ci' && e.key === 'w') {
-          this.pendingOp = '';
-          this.vimCallbacks.onKeyBufferChanged('');
-          const { $from } = this.editor.state.selection;
-          const lineText = $from.parent.textContent;
-          let s = $from.parentOffset;
-          let t = $from.parentOffset;
-          while (s > 0 && /[\w\u4e00-\u9fff]/.test(lineText[s - 1])) s--;
-          while (t < lineText.length && /[\w\u4e00-\u9fff]/.test(lineText[t])) t++;
-          const blockStart = $from.start($from.depth);
-          if (t > s) {
-            this.editor.chain().focus().deleteRange({ from: blockStart + s, to: blockStart + t }).run();
-          }
-          this.vimMode = 'insert';
-          this.syncRichVimVisual();
-          this.vimCallbacks.onStatusFeedback('ciw 已修改当前词');
-          return;
-        }
-
-        const combo = this.pendingOp + e.key;
-        if (combo === 'ci') {
-          this.pendingOp = 'ci';
-          this.vimCallbacks.onKeyBufferChanged('ci');
-          return;
-        }
-
-        this.pendingOp = '';
-        this.vimCallbacks.onKeyBufferChanged('');
-
-        if (combo === 'dd') {
-          const { $from } = this.editor.state.selection;
-          const depth = Math.max(1, $from.depth);
-          if ($from.depth >= 1) {
-            const start = $from.before(depth);
-            const end = $from.after(depth);
-            this.yankBuffer = $from.parent.textContent;
-            if (this.editor.state.doc.childCount <= 1 && depth === 1) {
-              this.editor.chain().focus().deleteRange({ from: start + 1, to: Math.max(start + 1, end - 1) }).run();
-            } else {
-              this.editor.chain().focus().deleteRange({ from: start, to: end }).run();
-            }
-            this.vimCallbacks.onStatusFeedback('dd 已删除当前行');
-          }
-          return;
-        }
-        if (combo === 'dw') {
-          const { from } = this.editor.state.selection;
-          moveSel('forward', 'word');
-          const newTo = this.editor.state.selection.to;
-          if (newTo > from) {
-            this.editor.chain().focus().deleteRange({ from, to: newTo }).run();
-            this.vimCallbacks.onStatusFeedback('dw 已删除单词');
-          }
-          return;
-        }
-        if (combo === 'cc') {
-          const { $from } = this.editor.state.selection;
-          if ($from.depth >= 1) {
-            const start = $from.start($from.depth);
-            const end = $from.end($from.depth);
-            this.yankBuffer = $from.parent.textContent;
-            this.editor.chain().focus().deleteRange({ from: start, to: end }).run();
-            this.vimMode = 'insert';
-            this.syncRichVimVisual();
-            this.vimCallbacks.onStatusFeedback('cc 已清空当前行并进入输入模式');
-          }
-          return;
-        }
-        if (combo === 'yy') {
-          const { $from } = this.editor.state.selection;
-          this.yankBuffer = $from.parent.textContent;
-          this.vimCallbacks.onStatusFeedback('yy 已复制当前行');
-          return;
-        }
-        if (combo === 'gg') {
-          this.editor.commands.focus('start');
-          this.vimCallbacks.onStatusFeedback('gg 跳转至文档顶部');
-          return;
-        }
-        return;
-      }
-
-      const mappedKey = this.vimNormalRemaps.has(e.key) ? this.vimNormalRemaps.get(e.key)! : e.key;
-
-      switch (mappedKey) {
-        case '^': e.preventDefault(); moveSel('backward', 'lineboundary'); break;
-        case ':': e.preventDefault(); this.openCmdLine(':'); break;
-        case '/': e.preventDefault(); this.openCmdLine('/'); break;
-        case 'n':
-          e.preventDefault();
-          if (this.lastSearchQuery) (window as any).find?.(this.lastSearchQuery, false, false, true);
-          break;
-        case 'N':
-          e.preventDefault();
-          if (this.lastSearchQuery) (window as any).find?.(this.lastSearchQuery, false, true, true);
-          break;
-        case 'v':
-        case 'V':
-          e.preventDefault();
-          this.vimMode = this.vimMode === 'visual' ? 'normal' : 'visual';
-          this.syncRichVimVisual();
-          break;
-        case 'i': e.preventDefault(); this.vimMode = 'insert'; this.syncRichVimVisual(); break;
-        case 'I': e.preventDefault(); moveSel('backward', 'lineboundary'); this.vimMode = 'insert'; this.syncRichVimVisual(); break;
-        case 'a': e.preventDefault(); moveSel('forward', 'character'); this.vimMode = 'insert'; this.syncRichVimVisual(); break;
-        case 'A': e.preventDefault(); moveSel('forward', 'lineboundary'); this.vimMode = 'insert'; this.syncRichVimVisual(); break;
-        case 'o':
-          e.preventDefault();
-          moveSel('forward', 'lineboundary');
-          this.editor.chain().focus().splitBlock().run();
-          this.vimMode = 'insert';
-          this.syncRichVimVisual();
-          break;
-        case 'O':
-          e.preventDefault();
-          moveSel('backward', 'lineboundary');
-          this.editor.chain().focus().splitBlock().run();
-          moveSel('backward', 'line');
-          this.vimMode = 'insert';
-          this.syncRichVimVisual();
-          break;
-        case 'h': e.preventDefault(); moveSel('backward', 'character'); break;
-        case 'l': e.preventDefault(); moveSel('forward', 'character'); break;
-        case 'j': e.preventDefault(); moveSel('forward', 'line'); break;
-        case 'k': e.preventDefault(); moveSel('backward', 'line'); break;
-        case 'w':
-        case 'e': e.preventDefault(); moveSel('forward', 'word'); break;
-        case 'b': e.preventDefault(); moveSel('backward', 'word'); break;
-        case '0': e.preventDefault(); moveSel('backward', 'lineboundary'); break;
-        case '$': e.preventDefault(); moveSel('forward', 'lineboundary'); break;
-        case 'D': {
-          e.preventDefault();
-          const { $from } = this.editor.state.selection;
-          const end = $from.end($from.depth);
-          if (end > $from.pos) {
-            this.yankBuffer = this.editor.state.doc.textBetween($from.pos, end);
-            this.editor.chain().focus().deleteRange({ from: $from.pos, to: end }).run();
-            this.vimCallbacks.onStatusFeedback('D 已删至行尾');
-          }
-          break;
-        }
-        case 'C': {
-          e.preventDefault();
-          const { $from } = this.editor.state.selection;
-          const end = $from.end($from.depth);
-          if (end > $from.pos) {
-            this.yankBuffer = this.editor.state.doc.textBetween($from.pos, end);
-            this.editor.chain().focus().deleteRange({ from: $from.pos, to: end }).run();
-          }
-          this.vimMode = 'insert';
-          this.syncRichVimVisual();
-          this.vimCallbacks.onStatusFeedback('C 已删至行尾并进入输入模式');
-          break;
-        }
-        case 'S': {
-          e.preventDefault();
-          const { $from } = this.editor.state.selection;
-          const start = $from.start($from.depth);
-          const end = $from.end($from.depth);
-          this.yankBuffer = $from.parent.textContent;
-          this.editor.chain().focus().deleteRange({ from: start, to: end }).run();
-          this.vimMode = 'insert';
-          this.syncRichVimVisual();
-          break;
-        }
-        case 'd':
-        case 'c':
-        case 'y':
-        case 'g':
-        case 'f':
-          e.preventDefault();
-          if (this.vimMode === 'visual' && (mappedKey === 'd' || mappedKey === 'c')) {
-            this.editor.chain().focus().deleteSelection().run();
-            this.vimMode = mappedKey === 'c' ? 'insert' : 'normal';
-            this.syncRichVimVisual();
-          } else {
-            this.pendingOp = mappedKey;
-            this.vimCallbacks.onKeyBufferChanged(this.pendingOp);
-          }
-          break;
-        case 'X': {
-          e.preventDefault();
-          const { from } = this.editor.state.selection;
-          if (from > 1) this.editor.chain().focus().deleteRange({ from: from - 1, to: from }).run();
-          break;
-        }
-        case 'p':
-        case 'P':
-          e.preventDefault();
-          if (this.yankBuffer) {
-            this.editor.chain().focus().insertContent(`<p>${this.escapeHtml(this.yankBuffer)}</p>`).run();
-            this.vimCallbacks.onStatusFeedback(`${mappedKey} 已粘贴`);
-          }
-          break;
-        case 'u':
-          e.preventDefault();
-          this.editor.chain().focus().undo().run();
-          this.vimCallbacks.onStatusFeedback('u 撤销');
-          break;
-        case 'x': {
-          e.preventDefault();
-          const { from, to } = this.editor.state.selection;
-          if (to > from) {
-            this.editor.chain().focus().deleteRange({ from, to }).run();
-          } else {
-            this.editor.chain().focus().deleteRange({ from, to: Math.min(from + 1, this.editor.state.doc.content.size) }).run();
-          }
-          break;
-        }
-        case 'G':
-          e.preventDefault();
-          this.editor.commands.focus('end');
-          this.vimCallbacks.onStatusFeedback('G 跳转至文档底部');
-          break;
-        default:
-          if (e.key.length === 1) e.preventDefault();
-          break;
-      }
-    }, true);
-  }
-
   load(noteId: string, html: string, readOnly: boolean): void {
     this.noteId = noteId;
     this.hideImageActionBar();
@@ -648,7 +314,8 @@ export class RichTextEditorController {
       ed.commands.setTextSelection(1);
     }
     this.suppressEmit = false;
-    this.syncRichVimVisual();
+    this.vimEngine.onDocumentLoaded();
+    this.setLineNumbers(this.showLineNumbers, this.relativeLineNumbers);
     this.scheduleStatsEmit(ed);
   }
 
@@ -980,6 +647,7 @@ export class RichTextEditorController {
     });
 
     this.findInput?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
       if (e.key === 'Enter' && this.findInput.value) {
         e.preventDefault();
         const ok = (window as any).find?.(this.findInput.value, false, false, true);

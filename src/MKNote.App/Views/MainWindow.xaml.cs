@@ -491,6 +491,7 @@ public sealed partial class MainWindow : Window
                     SendToEditor("editor.setLocale", new { dict = Strings.GetEditorLocaleDictionary(_settings.Language) });
                     PushSystemFontsToEditor();
                     PushGlobalBackgroundImageToEditor();
+                    PushLineNumbersToEditor();
                     PushMarkdownShortcutsToEditor();
                     if (_currentNote is not null)
                         await LoadNoteIntoEditorAsync(_currentNote);
@@ -512,6 +513,23 @@ public sealed partial class MainWindow : Window
                         await App.Vault.SaveSettingsAsync(_settings);
                         StatusLeftText.Text = $"✓ 正文字体已更新：{ExtractPrimaryFontName(_settings.EditorFontFamily)} · {_settings.EditorFontSize}px";
                     }
+                    break;
+
+                case "editor.lineNumberSettingsChanged":
+                    if (hasPayload)
+                    {
+                        if (payload.TryGetProperty("showLineNumbers", out var slnProp) && slnProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            _settings.ShowLineNumbers = slnProp.GetBoolean();
+                        if (payload.TryGetProperty("relativeLineNumbers", out var rlnProp) && rlnProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            _settings.VimRelativeLineNumbers = rlnProp.GetBoolean();
+                        await App.Vault.SaveSettingsAsync(_settings);
+                        StatusLeftText.Text = $"✓ 行号设置已保存（行号：{(_settings.ShowLineNumbers ? "开" : "关")} · 相对行号：{(_settings.VimRelativeLineNumbers ? "开" : "关")}）";
+                    }
+                    break;
+
+                case "vim.hostAction":
+                    if (hasPayload)
+                        await HandleVimHostActionAsync(payload);
                     break;
 
                 case "doc.contentChanged":
@@ -961,6 +979,7 @@ public sealed partial class MainWindow : Window
             },
             fontFamily = SystemFontService.BuildSafeEditorCssFontChain(_settings.EditorFontFamily),
             fontSize = _settings.EditorFontSize,
+            showLineNumbers = _settings.ShowLineNumbers,
             vimConfig = BuildVimConfigPayload(),
             mdShortcuts = BuildMarkdownShortcutsPayload(),
             globalBgImage = BuildGlobalBgImagePayload(),
@@ -1626,7 +1645,9 @@ public sealed partial class MainWindow : Window
         _autoSyncTimer.Start();
     }
 
-    private void OpenVimShortcuts_Click(object sender, RoutedEventArgs e)
+    private void OpenVimShortcuts_Click(object sender, RoutedEventArgs e) => OpenVimShortcutsWindow();
+
+    private void OpenVimShortcutsWindow(string? initialQuery = null)
     {
         var win = new VimShortcutsWindow(_settings, ShellRoot.ActualTheme, async (enableVim, customMappings) =>
         {
@@ -1637,7 +1658,7 @@ public sealed partial class MainWindow : Window
             StatusLeftText.Text = enableVim
                 ? $"已保存 {customMappings.Count} 条自定义 Vim 快捷键并立即生效"
                 : "已保存 Vim 快捷键配置";
-        });
+        }, initialQuery);
         win.Activate();
     }
 
@@ -1737,10 +1758,11 @@ public sealed partial class MainWindow : Window
             Value = Math.Clamp((int)Math.Round(_settings.GlobalBgImageOpacity * 100), 5, 100)
         };
 
-        // 4. Startup, Tray & Vim
+        // 4. Startup, Tray, Line Numbers & Vim
         var autoStartToggle = new ToggleSwitch { Header = Strings.T("set_autostart"), IsOn = AutoStartService.IsEnabled() };
         var closeToTrayToggle = new ToggleSwitch { Header = Strings.T("set_close_tray"), IsOn = _settings.CloseToTray };
         var lockOnTrayToggle = new ToggleSwitch { Header = "隐藏到托盘时自动锁定保险库", IsOn = _settings.LockOnMinimize };
+        var showLineNumbersToggle = new ToggleSwitch { Header = Strings.T("set_show_line_numbers"), IsOn = _settings.ShowLineNumbers };
         var vimToggle = new ToggleSwitch { Header = Strings.T("set_vim"), IsOn = _settings.EnableVimMode };
         var jkToggle = new ToggleSwitch { Header = Strings.T("set_vim_jk"), IsOn = _settings.VimJkEscape };
         var relLineToggle = new ToggleSwitch { Header = Strings.T("set_vim_rel"), IsOn = _settings.VimRelativeLineNumbers };
@@ -1773,6 +1795,7 @@ public sealed partial class MainWindow : Window
         sp.Children.Add(bgOpacitySlider);
         sp.Children.Add(defaultFmtCombo);
         sp.Children.Add(defaultMdModeCombo);
+        sp.Children.Add(showLineNumbersToggle);
         sp.Children.Add(vimToggle);
         sp.Children.Add(jkToggle);
         sp.Children.Add(relLineToggle);
@@ -1873,6 +1896,7 @@ public sealed partial class MainWindow : Window
 
             _settings.CloseToTray = closeToTrayToggle.IsOn;
             _settings.LockOnMinimize = lockOnTrayToggle.IsOn;
+            _settings.ShowLineNumbers = showLineNumbersToggle.IsOn;
             _settings.EnableVimMode = vimToggle.IsOn;
             _settings.VimJkEscape = jkToggle.IsOn;
             _settings.VimRelativeLineNumbers = relLineToggle.IsOn;
@@ -1889,6 +1913,7 @@ public sealed partial class MainWindow : Window
             ApplyLocalization();
             PushSystemFontsToEditor();
             PushGlobalBackgroundImageToEditor();
+            PushLineNumbersToEditor();
             PushVimConfigToEditor();
             if (_currentNote is not null && !_currentNote.IsDeleted)
                 await LoadNoteIntoEditorAsync(_currentNote);
@@ -1916,9 +1941,128 @@ public sealed partial class MainWindow : Window
         {
             enabled = _settings.EnableVimMode,
             jkEscape = _settings.VimJkEscape,
+            showLineNumbers = _settings.ShowLineNumbers,
             relativeLineNumbers = _settings.VimRelativeLineNumbers,
             customMappings = activeCustom
         };
+    }
+
+    private void PushLineNumbersToEditor() =>
+        SendToEditor("editor.setLineNumbers", new
+        {
+            showLineNumbers = _settings.ShowLineNumbers,
+            relativeLineNumbers = _settings.VimRelativeLineNumbers
+        });
+
+    /// <summary>
+    /// 处理由 Markdown / 富文本 Vim 引擎发出的宿主级 Ex 命令与快捷键动作（保存并关闭标签、多标签切换、另存导出、打开帮助等）。
+    /// </summary>
+    private async Task HandleVimHostActionAsync(JsonElement payload)
+    {
+        var action = payload.TryGetProperty("action", out var aProp) ? aProp.GetString() : null;
+        if (string.IsNullOrWhiteSpace(action)) return;
+
+        switch (action)
+        {
+            case "saveAndCloseTab":
+                if (_currentNote is not null && !_currentNote.IsDeleted)
+                {
+                    var content = await App.Vault.ReadNoteContentAsync(_currentNote, _currentUnlockPassword);
+                    await App.Vault.SaveNoteContentAsync(_currentNote, content, _currentUnlockPassword, createRevision: true, revisionReason: "manual_save");
+                    await CloseTabAsync(_currentNote.Id);
+                }
+                break;
+
+            case "closeTab":
+                if (_currentNote is not null)
+                    await CloseTabAsync(_currentNote.Id);
+                break;
+
+            case "saveAndCloseAllTabs":
+                if (_currentNote is not null && !_currentNote.IsDeleted)
+                {
+                    var content = await App.Vault.ReadNoteContentAsync(_currentNote, _currentUnlockPassword);
+                    await App.Vault.SaveNoteContentAsync(_currentNote, content, _currentUnlockPassword, createRevision: true, revisionReason: "manual_save");
+                }
+                _openTabs.Clear();
+                RenderNoteTabs();
+                ShowEmptyEditorState();
+                break;
+
+            case "exportNote":
+                await ExportSingleNoteFlowAsync(_currentNote);
+                break;
+
+            case "openVimHelp":
+                var q = payload.TryGetProperty("query", out var qProp) ? qProp.GetString() : null;
+                OpenVimShortcutsWindow(q);
+                break;
+
+            case "newTab":
+                await CreateNoteInteractiveAsync(_settings.DefaultNewNoteFormat);
+                break;
+
+            case "nextTab":
+                await SwitchToNextTabAsync(reverse: false);
+                break;
+
+            case "prevTab":
+                await SwitchToNextTabAsync(reverse: true);
+                break;
+
+            case "gotoTab":
+                if (payload.TryGetProperty("index", out var idxProp) && idxProp.TryGetInt32(out var oneBased) && _openTabs.Count > 0)
+                {
+                    var targetIdx = Math.Clamp(oneBased - 1, 0, _openTabs.Count - 1);
+                    await ActivateTabByIdAsync(_openTabs[targetIdx].Id);
+                }
+                break;
+
+            case "gotoTabByTitle":
+                if (payload.TryGetProperty("title", out var tProp))
+                {
+                    var title = tProp.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(title))
+                    {
+                        var found = _openTabs.FirstOrDefault(t => t.Title.Contains(title, StringComparison.OrdinalIgnoreCase));
+                        if (found is not null)
+                            await ActivateTabByIdAsync(found.Id);
+                    }
+                }
+                break;
+
+            case "closeOtherTabs":
+                if (_currentNote is not null && _openTabs.Count > 1)
+                {
+                    var keepId = _currentNote.Id;
+                    _openTabs.RemoveAll(t => t.Id != keepId);
+                    RenderNoteTabs();
+                }
+                break;
+
+            case "moveTab":
+                if (_currentNote is not null && _openTabs.Count > 1 && payload.TryGetProperty("index", out var moveProp) && moveProp.TryGetInt32(out var destIdx))
+                {
+                    int curIdx = _openTabs.FindIndex(t => t.Id == _currentNote.Id);
+                    if (curIdx >= 0)
+                    {
+                        var item = _openTabs[curIdx];
+                        _openTabs.RemoveAt(curIdx);
+                        int clamped = Math.Clamp(destIdx, 0, _openTabs.Count);
+                        _openTabs.Insert(clamped, item);
+                        RenderNoteTabs();
+                    }
+                }
+                break;
+
+            case "listTabs":
+                var summary = _openTabs.Count == 0
+                    ? "当前无已打开标签页"
+                    : "标签页: " + string.Join(" | ", _openTabs.Select((t, i) => $"{i + 1}:{(t.Id == _currentNote?.Id ? "*" : "")}{t.Title}"));
+                StatusLeftText.Text = summary;
+                SendToEditor("editor.vimStatus", new { message = summary });
+                break;
+        }
     }
 
     private object BuildMarkdownShortcutsPayload()

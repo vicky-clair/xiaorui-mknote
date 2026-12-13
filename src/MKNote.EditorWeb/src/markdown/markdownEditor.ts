@@ -3,9 +3,10 @@ import { EditorView, Decoration, DecorationSet, ViewPlugin, ViewUpdate, WidgetTy
 import { defaultKeymap, history, historyKeymap, undo, redo } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
+import { foldCode, unfoldCode, toggleFold, foldAll, unfoldAll } from '@codemirror/language';
 import { autocompletion, CompletionContext } from '@codemirror/autocomplete';
 import { searchKeymap } from '@codemirror/search';
-import { vim, Vim, getCM } from '@replit/codemirror-vim';
+import { vim, Vim, getCM, CodeMirror } from '@replit/codemirror-vim';
 import { marked } from 'marked';
 import katex from 'katex';
 import mermaid from 'mermaid';
@@ -38,6 +39,10 @@ export interface VimStatusCallbacks {
   onModeChanged: (mode: string) => void;
   onKeyBufferChanged: (keys: string) => void;
   onStatusFeedback: (msg: string) => void;
+}
+
+export interface MdLineNumberChangeCallback {
+  (showLineNumbers: boolean, relativeLineNumbers: boolean): void;
 }
 
 const RESERVED_SHORTCUTS = new Set([
@@ -366,12 +371,15 @@ export class MarkdownEditorController {
 
   private noteId = '';
   private mode: MdViewMode = 'live';
+  private showLineNumbers = false;
   private vimConfig: VimConfig = { enabled: false, jkEscape: true, relativeLineNumbers: false, customMappings: [] };
   private appliedCustomMaps: { lhs: string; mode: string }[] = [];
   private mdShortcutMap = new Map<string, string>();
   private knownTitles: string[] = [];
   private keyBuffer = '';
   private lastCursorLine = -1;
+  private clipboardCache = '';
+  private vimExtensionsRegistered = false;
   private debounceTimer: number | null = null;
   private splitRenderTimer: number | null = null;
   private statsTimer: number | null = null;
@@ -387,7 +395,10 @@ export class MarkdownEditorController {
   private readonly propsPanel = document.getElementById('md-properties')!;
   private readonly propsBody = document.getElementById('md-properties-body')!;
 
-  constructor(private readonly vimCallbacks: VimStatusCallbacks) {
+  constructor(
+    private readonly vimCallbacks: VimStatusCallbacks,
+    private readonly onLineNumberChanged?: MdLineNumberChangeCallback
+  ) {
     mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'default' });
     this.registerVimExCommands();
     this.loadDefaultMdShortcuts();
@@ -433,7 +444,21 @@ export class MarkdownEditorController {
 
   private wireMarkdownShortcuts(): void {
     this.cmHost.addEventListener('keydown', (e) => {
-      if (!this.view || (!e.ctrlKey && !e.metaKey && !e.altKey)) return;
+      if (!this.view) return;
+      if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
+
+      // 在 Vim 普通/可视模式下，即使中文标点开启，按全角冒号 `：` 也直接打开 Ex 命令行（方便输入 :行号 跳转）
+      if (this.vimConfig.enabled && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '：') {
+        const cm = getCM(this.view);
+        if (cm && !cm.state.vim?.insertMode) {
+          e.preventDefault();
+          e.stopPropagation();
+          Vim.handleKey(cm, ':', 'user');
+          return;
+        }
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) return;
       const combo = normalizeShortcutEvent(e);
       if (RESERVED_SHORTCUTS.has(combo)) return; // Never shadow fixed app hotkeys
       const action = this.mdShortcutMap.get(combo);
@@ -443,24 +468,249 @@ export class MarkdownEditorController {
         this.execMdAction(action);
       }
     }, true);
+
+    // 聚焦编辑器时同步系统剪贴板文本至缓存，供 Vim "+p / "*p 使用
+    this.cmHost.addEventListener('focusin', () => {
+      if (this.vimConfig.enabled && navigator.clipboard?.readText) {
+        navigator.clipboard.readText().then((t) => {
+          if (typeof t === 'string') this.clipboardCache = t;
+        }).catch(() => {});
+      }
+    });
   }
 
   private registerVimExCommands(): void {
+    if (this.vimExtensionsRegistered) return;
+    this.vimExtensionsRegistered = true;
+
+    // 1. 补全 Vim Cheat Sheet 缺失的高频动作与移动命令：g_, gp/gP, ZZ/ZQ, gt/gT, 折叠 za/zo/zc/zr/zm
+    Vim.defineMotion('mkLastNonBlank', (cm, head) => {
+      const lineText = cm.getLine(head.line) || '';
+      const trimmed = lineText.replace(/\s+$/, '');
+      const ch = Math.max(0, trimmed.length - 1);
+      return new CodeMirror.Pos(head.line, ch);
+    });
+    Vim.mapCommand('g_', 'motion', 'mkLastNonBlank', { inclusive: true }, { context: 'normal' });
+    Vim.mapCommand('g_', 'motion', 'mkLastNonBlank', { inclusive: true }, { context: 'visual' });
+
+    Vim.defineAction('mkPasteMoveAfter', (cm, actionArgs) => {
+      const regName = actionArgs.registerName || '"';
+      const reg = Vim.getRegisterController().getRegister(regName);
+      const raw = reg?.toString() || '';
+      if (!raw) return;
+      const repeat = Math.max(1, actionArgs.repeat || 1);
+      const text = raw.repeat(repeat);
+      const cur = cm.getCursor();
+      const after = !!actionArgs.after;
+      if (reg.linewise) {
+        const lineText = cm.getLine(cur.line) || '';
+        const insertPos = after ? new CodeMirror.Pos(cur.line, lineText.length) : new CodeMirror.Pos(cur.line, 0);
+        const payload = after ? `\n${text.replace(/\n$/, '')}` : `${text.replace(/\n$/, '')}\n`;
+        cm.replaceRange(payload, insertPos, insertPos);
+        const insertedLines = text.replace(/\n$/, '').split('\n').length;
+        const targetLine = Math.min(cm.lastLine(), (after ? cur.line + 1 : cur.line) + insertedLines);
+        cm.setCursor(new CodeMirror.Pos(targetLine, 0));
+      } else {
+        const lineLen = (cm.getLine(cur.line) || '').length;
+        const ch = after ? Math.min(cur.ch + 1, lineLen) : cur.ch;
+        const pos = new CodeMirror.Pos(cur.line, ch);
+        cm.replaceRange(text, pos, pos);
+        const endIdx = cm.indexFromPos(pos) + text.length;
+        cm.setCursor(cm.posFromIndex(endIdx));
+      }
+    });
+    Vim.mapCommand('gp', 'action', 'mkPasteMoveAfter', { after: true, isEdit: true }, { context: 'normal' });
+    Vim.mapCommand('gP', 'action', 'mkPasteMoveAfter', { after: false, isEdit: true }, { context: 'normal' });
+
+    Vim.defineAction('mkSaveAndCloseTab', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
+      this.vimCallbacks.onStatusFeedback('ZZ 已保存并关闭当前标签');
+    });
+    Vim.defineAction('mkCloseTab', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'closeTab' });
+      this.vimCallbacks.onStatusFeedback('ZQ 关闭当前标签');
+    });
+    Vim.mapCommand('ZZ', 'action', 'mkSaveAndCloseTab', {}, { context: 'normal' });
+    Vim.mapCommand('ZQ', 'action', 'mkCloseTab', {}, { context: 'normal' });
+
+    Vim.defineAction('mkNextOrGotoTab', (_cm, actionArgs) => {
+      if (actionArgs.repeatIsExplicit && actionArgs.repeat > 0) {
+        hostBridge.postEvent('vim.hostAction', { action: 'gotoTab', index: actionArgs.repeat });
+      } else {
+        hostBridge.postEvent('vim.hostAction', { action: 'nextTab' });
+      }
+    });
+    Vim.defineAction('mkPrevTab', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'prevTab' });
+    });
+    Vim.mapCommand('gt', 'action', 'mkNextOrGotoTab', {}, { context: 'normal' });
+    Vim.mapCommand('gT', 'action', 'mkPrevTab', {}, { context: 'normal' });
+
+    // 代码/标题折叠命令：za / zo / zc / zr / zm
+    Vim.defineAction('mkToggleFold', () => { if (this.view) toggleFold(this.view); });
+    Vim.defineAction('mkOpenFold', () => { if (this.view) unfoldCode(this.view); });
+    Vim.defineAction('mkCloseFold', () => { if (this.view) foldCode(this.view); });
+    Vim.defineAction('mkOpenAllFolds', () => { if (this.view) unfoldAll(this.view); });
+    Vim.defineAction('mkCloseAllFolds', () => { if (this.view) foldAll(this.view); });
+    Vim.mapCommand('za', 'action', 'mkToggleFold', {}, { context: 'normal' });
+    Vim.mapCommand('zA', 'action', 'mkToggleFold', {}, { context: 'normal' });
+    Vim.mapCommand('zo', 'action', 'mkOpenFold', {}, { context: 'normal' });
+    Vim.mapCommand('zO', 'action', 'mkOpenAllFolds', {}, { context: 'normal' });
+    Vim.mapCommand('zc', 'action', 'mkCloseFold', {}, { context: 'normal' });
+    Vim.mapCommand('zC', 'action', 'mkCloseAllFolds', {}, { context: 'normal' });
+    Vim.mapCommand('zr', 'action', 'mkOpenAllFolds', {}, { context: 'normal' });
+    Vim.mapCommand('zR', 'action', 'mkOpenAllFolds', {}, { context: 'normal' });
+    Vim.mapCommand('zm', 'action', 'mkCloseAllFolds', {}, { context: 'normal' });
+    Vim.mapCommand('zM', 'action', 'mkCloseAllFolds', {}, { context: 'normal' });
+
+    // 2. 系统剪贴板寄存器 "+ 与 "* 桥接
+    const createClipboardRegister = () => {
+      const reg = {
+        keyBuffer: [] as string[],
+        insertModeChanges: [] as any[],
+        searchQueries: [] as string[],
+        linewise: false,
+        blockwise: false,
+        setText: (text?: string, linewise?: boolean, blockwise?: boolean) => {
+          const val = text ?? '';
+          this.clipboardCache = val;
+          reg.linewise = !!linewise;
+          reg.blockwise = !!blockwise;
+          try { navigator.clipboard?.writeText(val).catch(() => {}); } catch { }
+        },
+        pushText: (text: string, linewise?: boolean) => {
+          this.clipboardCache = (this.clipboardCache || '') + text;
+          if (linewise !== undefined) reg.linewise = !!linewise;
+          try { navigator.clipboard?.writeText(this.clipboardCache).catch(() => {}); } catch { }
+        },
+        pushInsertModeChanges: () => {},
+        pushSearchQuery: () => {},
+        clear: () => { this.clipboardCache = ''; reg.linewise = false; reg.blockwise = false; },
+        toString: () => this.clipboardCache
+      };
+      return reg;
+    };
+    Vim.defineRegister('+', createClipboardRegister());
+    Vim.defineRegister('*', createClipboardRegister());
+
+    // 3. 行号选项 :set nu / nonu / rnu / nornu
+    Vim.defineOption('number', false, 'boolean', ['nu'], (val) => {
+      if (typeof val === 'boolean') {
+        this.setLineNumbers(val, this.vimConfig.relativeLineNumbers);
+        this.onLineNumberChanged?.(val, this.vimConfig.relativeLineNumbers);
+        this.vimCallbacks.onStatusFeedback(val ? ':set number 已开启文档行号' : ':set nonumber 已关闭绝对行号');
+      }
+      return this.showLineNumbers;
+    });
+    Vim.defineOption('relativenumber', false, 'boolean', ['rnu'], (val) => {
+      if (typeof val === 'boolean') {
+        this.setLineNumbers(this.showLineNumbers, val);
+        this.onLineNumberChanged?.(this.showLineNumbers, val);
+        this.vimCallbacks.onStatusFeedback(val ? ':set relativenumber 已开启相对行号' : ':set norelativenumber 已关闭相对行号');
+      }
+      return this.vimConfig.relativeLineNumbers;
+    });
+
+    // 4. 完备 Ex 命令（保存、退出、标签页、分屏、帮助、清除高亮、跳转历史）
     Vim.defineEx('write', 'w', () => {
       hostBridge.postEvent('doc.forceSaveRequested');
       this.vimCallbacks.onStatusFeedback(':w 已写入并创建本地版本快照');
     });
     Vim.defineEx('wq', 'wq', () => {
-      hostBridge.postEvent('doc.forceSaveRequested');
-      this.vimCallbacks.onStatusFeedback(':wq 已保存本地快照');
+      hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
+      this.vimCallbacks.onStatusFeedback(':wq 已保存并关闭当前标签');
     });
-    Vim.defineEx('nohlsearch', 'noh', () => {
+    Vim.defineEx('xit', 'x', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
+      this.vimCallbacks.onStatusFeedback(':x 已保存并关闭当前标签');
+    });
+    Vim.defineEx('quit', 'q', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'closeTab' });
+      this.vimCallbacks.onStatusFeedback(':q 关闭当前标签页');
+    });
+    Vim.defineEx('close', 'clo', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'closeTab' });
+      this.vimCallbacks.onStatusFeedback(':close 关闭当前标签页');
+    });
+    Vim.defineEx('wqall', 'wqa', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseAllTabs' });
+      this.vimCallbacks.onStatusFeedback(':wqa 已保存并关闭全部标签页');
+    });
+    Vim.defineEx('qall', 'qa', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseAllTabs' });
+      this.vimCallbacks.onStatusFeedback(':qa 已关闭全部标签页');
+    });
+    Vim.defineEx('saveas', 'sav', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'exportNote' });
+      this.vimCallbacks.onStatusFeedback(':saveas 打开导出/另存为窗口');
+    });
+    Vim.defineEx('help', 'h', (_cm, params) => {
+      hostBridge.postEvent('vim.hostAction', { action: 'openVimHelp', query: (params.argString || '').trim() });
+      this.vimCallbacks.onStatusFeedback(':help 已打开 Vim 快捷键指南');
+    });
+    Vim.defineEx('tabnew', 'tabnew', (_cm, params) => {
+      hostBridge.postEvent('vim.hostAction', { action: 'newTab', title: (params.argString || '').trim() });
+      this.vimCallbacks.onStatusFeedback(':tabnew 新建笔记标签');
+    });
+    Vim.defineEx('edit', 'e', (_cm, params) => {
+      hostBridge.postEvent('vim.hostAction', { action: 'newTab', title: (params.argString || '').trim() });
+    });
+    Vim.defineEx('tabnext', 'tabn', () => hostBridge.postEvent('vim.hostAction', { action: 'nextTab' }));
+    Vim.defineEx('tabprevious', 'tabp', () => hostBridge.postEvent('vim.hostAction', { action: 'prevTab' }));
+    Vim.defineEx('tabclose', 'tabc', () => hostBridge.postEvent('vim.hostAction', { action: 'closeTab' }));
+    Vim.defineEx('tabonly', 'tabo', () => {
+      hostBridge.postEvent('vim.hostAction', { action: 'closeOtherTabs' });
+      this.vimCallbacks.onStatusFeedback(':tabonly 已关闭其他标签页');
+    });
+    Vim.defineEx('tabmove', 'tabm', (_cm, params) => {
+      const idx = parseInt((params.argString || '0').trim(), 10);
+      hostBridge.postEvent('vim.hostAction', { action: 'moveTab', index: Number.isFinite(idx) ? idx : 0 });
+    });
+    Vim.defineEx('bnext', 'bn', () => hostBridge.postEvent('vim.hostAction', { action: 'nextTab' }));
+    Vim.defineEx('bprevious', 'bp', () => hostBridge.postEvent('vim.hostAction', { action: 'prevTab' }));
+    Vim.defineEx('bdelete', 'bd', () => hostBridge.postEvent('vim.hostAction', { action: 'closeTab' }));
+    Vim.defineEx('buffer', 'b', (_cm, params) => {
+      const arg = (params.argString || '').trim();
+      if (/^\d+$/.test(arg)) hostBridge.postEvent('vim.hostAction', { action: 'gotoTab', index: parseInt(arg, 10) });
+      else if (arg) hostBridge.postEvent('vim.hostAction', { action: 'gotoTabByTitle', title: arg });
+    });
+    Vim.defineEx('ls', 'ls', () => hostBridge.postEvent('vim.hostAction', { action: 'listTabs' }));
+    Vim.defineEx('buffers', 'buffers', () => hostBridge.postEvent('vim.hostAction', { action: 'listTabs' }));
+    Vim.defineEx('split', 'sp', () => {
+      this.setViewMode(this.mode === 'split' ? 'live' : 'split');
+      this.vimCallbacks.onStatusFeedback(this.mode === 'split' ? ':split 已切换至左右分屏预览' : ':split 已返回行内实时预览');
+    });
+    Vim.defineEx('vsplit', 'vs', () => {
+      this.setViewMode(this.mode === 'split' ? 'live' : 'split');
+      this.vimCallbacks.onStatusFeedback(this.mode === 'split' ? ':vsplit 已切换至左右分屏预览' : ':vsplit 已返回行内实时预览');
+    });
+    Vim.defineEx('jumps', 'ju', () => {
+      this.vimCallbacks.onStatusFeedback('跳转历史：按 Ctrl+O 返回较早位置 / Ctrl+I 前往较晚位置');
+    });
+    Vim.defineEx('nohlsearch', 'noh', (cm) => {
+      const searchState = cm?.state?.vim?.searchState_;
+      if (searchState) {
+        const overlay = searchState.getOverlay();
+        if (overlay) cm.removeOverlay(overlay);
+        searchState.setOverlay(null);
+      }
       this.vimCallbacks.onStatusFeedback(':noh 已清除搜索高亮');
     });
   }
 
   setKnownNoteTitles(titles: string[]): void {
     this.knownTitles = titles;
+  }
+
+  /** 设置 Markdown 编辑器的文档行号显示（独立开关 + Vim 相对行号）。 */
+  setLineNumbers(showLineNumbers: boolean, relativeLineNumbers: boolean): void {
+    this.showLineNumbers = showLineNumbers;
+    this.vimConfig = { ...this.vimConfig, relativeLineNumbers };
+    if (this.view) {
+      this.view.dispatch({
+        effects: this.gutterCompartment.reconfigure(this.buildGutterExtension())
+      });
+    }
   }
 
   setVimConfig(cfg: VimConfig): void {
@@ -484,8 +734,8 @@ export class MarkdownEditorController {
       const customCount = cfg.customMappings?.length ?? 0;
       this.vimCallbacks.onStatusFeedback(
         customCount > 0
-          ? `Vim 模式已激活（含 ${customCount} 条自定义映射）· 支持 :w / :noh / 搜索 / Visual`
-          : 'Vim 模式已激活 · 支持 gj/gk 换行移动 / :w / :noh / dd / yy / ciw / Visual'
+          ? `Vim 模式已激活（含 ${customCount} 条自定义映射）· 支持 :行号跳转 / :w / :q / :set nu / :%s / 宏 / 标记`
+          : 'Vim 模式已激活 · 支持 :行号跳转 / :w / :q / :set nu / :%s / Visual / 宏 / 标记 / 折叠'
       );
     }
   }
@@ -532,13 +782,18 @@ export class MarkdownEditorController {
   }
 
   private buildGutterExtension() {
-    if (!this.vimConfig.enabled || !this.vimConfig.relativeLineNumbers) return [];
-    return lineNumbers({
-      formatNumber: (lineNo, state) => {
-        const cur = state.doc.lineAt(state.selection.main.head).number;
-        return lineNo === cur ? String(lineNo) : String(Math.abs(lineNo - cur));
-      }
-    });
+    if (this.vimConfig.enabled && this.vimConfig.relativeLineNumbers) {
+      return lineNumbers({
+        formatNumber: (lineNo, state) => {
+          const cur = state.doc.lineAt(state.selection.main.head).number;
+          return lineNo === cur ? String(lineNo) : String(Math.abs(lineNo - cur));
+        }
+      });
+    }
+    if (this.showLineNumbers) {
+      return lineNumbers();
+    }
+    return [];
   }
 
   private readonly vimModeHandler = (ev: { mode: string; subMode?: string }) => {

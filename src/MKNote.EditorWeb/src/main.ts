@@ -16,6 +16,7 @@ const vimHintText = document.getElementById('vim-hint-text')!;
 const globalBgLayer = document.getElementById('global-bg-layer')!;
 
 let vimConfig: VimConfig = { enabled: false, jkEscape: true, relativeLineNumbers: false };
+let showLineNumbers = false;
 
 function updateVimStatusBar(mode: string): void {
   vimStatusBar.classList.toggle('hidden', !vimConfig.enabled || currentFormat === 'graph' || currentFormat === 'empty');
@@ -117,10 +118,32 @@ function applyEditorFontSettings(primaryFont?: string, fontSize?: number, notify
   }
 }
 
-const richCtrl = new RichTextEditorController(vimCallbacks, (fontFamily, fontSize) => {
-  applyEditorFontSettings(fontFamily, fontSize, true);
+function applyLineNumberSettings(show: boolean, relative: boolean, notifyHost = false): void {
+  showLineNumbers = !!show;
+  vimConfig = { ...vimConfig, relativeLineNumbers: !!relative };
+  mdCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
+  richCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
+
+  if (notifyHost) {
+    hostBridge.postEvent('editor.lineNumberSettingsChanged', {
+      showLineNumbers,
+      relativeLineNumbers: vimConfig.relativeLineNumbers
+    });
+  }
+}
+
+const richCtrl = new RichTextEditorController(
+  vimCallbacks,
+  (fontFamily, fontSize) => {
+    applyEditorFontSettings(fontFamily, fontSize, true);
+  },
+  (show, relative) => {
+    applyLineNumberSettings(show, relative, true);
+  }
+);
+const mdCtrl = new MarkdownEditorController(vimCallbacks, (show, relative) => {
+  applyLineNumberSettings(show, relative, true);
 });
-const mdCtrl = new MarkdownEditorController(vimCallbacks);
 const graphView = new KnowledgeGraphView();
 
 mdFontSelect?.addEventListener('change', () => {
@@ -221,7 +244,9 @@ function applyLocale(dict: Record<string, string>): void {
 function applyVimConfig(cfg: VimConfig): void {
   vimConfig = { ...cfg };
   mdCtrl.setVimConfig(vimConfig);
-  richCtrl.setVimConfig(vimConfig.enabled, vimConfig.jkEscape, vimConfig.customMappings);
+  richCtrl.setVimConfig(vimConfig.enabled, vimConfig.jkEscape, vimConfig.relativeLineNumbers, vimConfig.customMappings);
+  mdCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
+  richCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
   vimStatusBar.classList.toggle('hidden', !vimConfig.enabled || currentFormat === 'graph' || currentFormat === 'empty');
   if (vimConfig.enabled) updateVimStatusBar('normal');
 }
@@ -284,7 +309,11 @@ hostBridge.onMessage((msg) => {
       if (p.fontFamily || p.fontSize) {
         applyEditorFontSettings(p.fontFamily, p.fontSize, false);
       }
+      if (typeof p.showLineNumbers === 'boolean') {
+        showLineNumbers = p.showLineNumbers;
+      }
       if (p.vimConfig) applyVimConfig(p.vimConfig);
+      else applyLineNumberSettings(showLineNumbers, vimConfig.relativeLineNumbers, false);
       if (Array.isArray(p.mdShortcuts)) mdCtrl.setMarkdownShortcuts(p.mdShortcuts);
       if (p.globalBgImage !== undefined) {
         applyGlobalBackgroundImage(p.globalBgImage?.url, p.globalBgImage?.fit, p.globalBgImage?.opacity);
@@ -302,12 +331,27 @@ hostBridge.onMessage((msg) => {
     }
 
     case 'editor.setVimConfig':
+      if (typeof p.showLineNumbers === 'boolean') showLineNumbers = p.showLineNumbers;
       applyVimConfig({
         enabled: !!p.enabled,
         jkEscape: p.jkEscape ?? true,
         relativeLineNumbers: !!p.relativeLineNumbers,
         customMappings: Array.isArray(p.customMappings) ? p.customMappings : []
       });
+      break;
+
+    case 'editor.setLineNumbers':
+      applyLineNumberSettings(
+        typeof p.showLineNumbers === 'boolean' ? p.showLineNumbers : showLineNumbers,
+        typeof p.relativeLineNumbers === 'boolean' ? p.relativeLineNumbers : vimConfig.relativeLineNumbers,
+        false
+      );
+      break;
+
+    case 'editor.vimStatus':
+      if (typeof p.message === 'string') {
+        vimHintText.textContent = p.message;
+      }
       break;
 
     case 'editor.setBackground':
@@ -376,6 +420,7 @@ hostBridge.onMessage((msg) => {
 
 // 监听编辑器内受保护的固定全局快捷键（Esc 退出图谱、Ctrl+E 切换阅读模式、Ctrl+S 强制保存、Ctrl+H 查找替换）
 window.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.key === 'Process' || e.keyCode === 229) return;
   if (e.key === 'Escape' && currentFormat === 'graph') {
     e.preventDefault();
     graphView.stop();

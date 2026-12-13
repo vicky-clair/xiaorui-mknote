@@ -360,12 +360,61 @@ body.theme-dark.bg-paper {
   position: relative;
 }
 
+.rich-editor-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-height: 100%;
+}
+
+.rich-line-gutter {
+  position: relative;
+  flex: 0 0 46px;
+  width: 46px;
+  min-height: 100%;
+  border-right: 1px solid var(--doc-border);
+  background: color-mix(in srgb, var(--doc-bg) 96%, var(--doc-fg) 2%);
+  color: var(--doc-muted);
+  font-family: var(--doc-mono);
+  font-size: 12px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.rich-gutter-num {
+  position: absolute;
+  left: 0;
+  right: 8px;
+  text-align: right;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: color 120ms ease, opacity 120ms ease;
+}
+
+.rich-gutter-num:hover {
+  opacity: 1;
+  color: var(--doc-fg);
+}
+
+.rich-gutter-num.active {
+  color: var(--doc-accent);
+  font-weight: 700;
+  opacity: 1;
+}
+
 #rich-editor {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   max-width: none;
   margin: 0;
   padding: 20px 24px 80px;
   min-height: 100%;
+}
+
+#rich-container.has-line-numbers #rich-editor {
+  padding-left: 16px;
 }
 
 .ProseMirror {
@@ -859,6 +908,12 @@ body.theme-dark.bg-paper {
 .ProseMirror.vim-normal-mode {
   caret-color: #2b88d8;
 }
+.ProseMirror.vim-replace-mode {
+  caret-color: #ef4444;
+}
+.ProseMirror.vim-visual-mode {
+  caret-color: #8b5cf6;
+}
 
 /* 屏幕态隐藏打印标题头，仅在 WebView2 导出 PDF / 打印时展示 */
 .print-doc-header {
@@ -901,6 +956,7 @@ body.theme-dark.bg-paper {
   .slash-menu,
   .global-bg-layer,
   .graph-toolbar,
+  .rich-line-gutter,
   #md-cm-host {
     display: none !important;
   }

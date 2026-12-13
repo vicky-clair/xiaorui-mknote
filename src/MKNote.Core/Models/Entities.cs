@@ -189,6 +189,8 @@ public sealed class AppSettings
     public string UiFontFamily { get; set; } = "Microsoft YaHei UI";
     public string EditorFontFamily { get; set; } = "Microsoft YaHei UI";
     public int EditorFontSize { get; set; } = 15;
+    /// <summary>是否在富文本与 Markdown 编辑器中显示文档行号。</summary>
+    public bool ShowLineNumbers { get; set; } = false;
     public bool EnableVimMode { get; set; } = false;
     public bool VimJkEscape { get; set; } = true;
     public bool VimRelativeLineNumbers { get; set; } = false;
