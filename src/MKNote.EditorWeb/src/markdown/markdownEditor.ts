@@ -13,6 +13,16 @@ import mermaid from 'mermaid';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
 import { collectMdVisualLines, createMdVisualLineNumbersExtension, jumpToMdVisualLine, measureDomVisualRows } from './mdVisualLineNumbers';
+import { EMOJI_COMPLETION_LIST, lookupEmoji } from './emojiCatalog';
+import {
+  maskFencedCodeBlocks,
+  unmaskFencedCodeBlocks,
+  extractFootnotes,
+  preprocessHeadingIds,
+  preprocessDefinitionLists,
+  preprocessInlineExtensions,
+  postprocessExtendedHtml
+} from './mdExtendedSyntax';
 
 export type MdViewMode = 'live' | 'split' | 'reading';
 
@@ -129,6 +139,22 @@ class InlineMathWidget extends WidgetType {
   }
 }
 
+class EmojiWidget extends WidgetType {
+  constructor(private readonly emoji: string, private readonly code: string) {
+    super();
+  }
+  eq(other: EmojiWidget): boolean {
+    return this.emoji === other.emoji && this.code === other.code;
+  }
+  toDOM(): HTMLElement {
+    const span = document.createElement('span');
+    span.className = 'cm-md-emoji';
+    span.textContent = this.emoji;
+    span.title = `:${this.code}:`;
+    return span;
+  }
+}
+
 class InlineImageWidget extends WidgetType {
   constructor(
     private readonly alt: string,
@@ -228,25 +254,65 @@ function createLivePreviewPlugin() {
         const decos: { from: number; to: number; deco: Decoration }[] = [];
 
         for (const { from, to } of view.visibleRanges) {
+          // 粗略追踪围栏代码块状态，避免在代码块内部误渲染 Markdown 装饰
+          let inFence = false;
+          const firstVisibleLine = view.state.doc.lineAt(from).number;
+          for (let ln = 1; ln < firstVisibleLine; ln++) {
+            if (/^\s*(?:`{3,}|~{3,})/.test(view.state.doc.line(ln).text)) inFence = !inFence;
+          }
+
           let pos = from;
           while (pos <= to) {
             const line = view.state.doc.lineAt(pos);
             const text = line.text;
             const isActiveLine = line.number === cursorLine;
 
-            // Headings
-            const hm = /^(#{1,3})\s+/.exec(text);
+            if (/^\s*(?:`{3,}|~{3,})/.test(text)) {
+              inFence = !inFence;
+              pos = line.to + 1;
+              continue;
+            }
+            if (inFence) {
+              pos = line.to + 1;
+              continue;
+            }
+
+            // Headings H1-H6 + 自定义标题 ID {#custom-id}
+            const hm = /^(#{1,6})\s+/.exec(text);
             if (hm) {
               const lvl = hm[1].length;
               decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: `cm-md-h${lvl}` }) });
               if (!isActiveLine) {
                 decos.push({ from: line.from, to: line.from + hm[0].length, deco: Decoration.replace({}) });
               }
+              const hidMatch = /\s+(\{#[A-Za-z0-9_\-\u4e00-\u9fff]+\})\s*$/.exec(text);
+              if (hidMatch) {
+                const hs = line.from + hidMatch.index + hidMatch[0].indexOf('{');
+                const he = hs + hidMatch[1].length;
+                decos.push({ from: hs, to: he, deco: Decoration.mark({ class: 'cm-md-heading-id' }) });
+              }
             }
 
-            // Callout line styling
+            // Callout & Blockquote line styling
             if (/^>\s*\[!\w+\]/.test(text)) {
               decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-md-callout-line' }) });
+            } else if (/^>\s?/.test(text)) {
+              decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-md-blockquote' }) });
+            }
+
+            // Definition list line (: definition)
+            if (/^:\s+.+/.test(text)) {
+              decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-md-deflist' }) });
+            }
+
+            // Horizontal rule (--- / *** / ___)
+            if (/^(?:---|\*\*\*|___)[ \t]*$/.test(text) && !isActiveLine) {
+              decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-md-hr' }) });
+            }
+
+            // Footnote definition [^1]: ...
+            if (/^\[\^[^\]]+\]:/.test(text)) {
+              decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-md-footnote-def' }) });
             }
 
             // Task checkboxes
@@ -276,7 +342,7 @@ function createLivePreviewPlugin() {
 
             // Inline KaTeX math
             if (!isActiveLine) {
-              const mathRe = /(?<!\$)\$([^\n$]+?)\$(?!\$)/g;
+              const mathRe = /(?<![\\$])\$([^\n$]+?)\$(?!\$)/g;
               let mm: RegExpExecArray | null;
               while ((mm = mathRe.exec(text)) !== null) {
                 const s = line.from + mm.index;
@@ -298,8 +364,33 @@ function createLivePreviewPlugin() {
               }
             }
 
+            // Markdown Links [text](url) & Bare URLs
+            const mdLinkRe = /(?<!!)\[([^\]]+)\]\((https?:\/\/[^)\s]+|#[^)\s]+)\)/g;
+            let lm: RegExpExecArray | null;
+            while ((lm = mdLinkRe.exec(text)) !== null) {
+              const s = line.from + lm.index;
+              const e = s + lm[0].length;
+              decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-link' }) });
+            }
+            const autoUrlRe = /(?<![(\["'=])(https?:\/\/[^\s<>)\]]+)/g;
+            let um: RegExpExecArray | null;
+            while ((um = autoUrlRe.exec(text)) !== null) {
+              const s = line.from + um.index;
+              const e = s + um[0].length;
+              decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-link' }) });
+            }
+
+            // Footnote inline refs [^1]
+            const fnRe = /(?<!\\)\[\^([^\]]+)\](?!:)/g;
+            let fnm: RegExpExecArray | null;
+            while ((fnm = fnRe.exec(text)) !== null) {
+              const s = line.from + fnm.index;
+              const e = s + fnm[0].length;
+              decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-footnote' }) });
+            }
+
             // Highlight ==text==
-            const hlRe = /==([^=\n]+)==/g;
+            const hlRe = /(?<!\\)==([^=\n]+)==/g;
             let hlm: RegExpExecArray | null;
             while ((hlm = hlRe.exec(text)) !== null) {
               const s = line.from + hlm.index;
@@ -311,8 +402,21 @@ function createLivePreviewPlugin() {
               }
             }
 
+            // Strikethrough ~~text~~
+            const strikeRe = /(?<!\\)~~([^~\n]+)~~/g;
+            let sm: RegExpExecArray | null;
+            while ((sm = strikeRe.exec(text)) !== null) {
+              const s = line.from + sm.index;
+              const e = s + sm[0].length;
+              decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-strike' }) });
+              if (!isActiveLine) {
+                decos.push({ from: s, to: s + 2, deco: Decoration.replace({}) });
+                decos.push({ from: e - 2, to: e, deco: Decoration.replace({}) });
+              }
+            }
+
             // Bold **text**
-            const boldRe = /\*\*([^*\n]+)\*\*/g;
+            const boldRe = /(?<!\\)\*\*([^*\n]+)\*\*/g;
             let bm: RegExpExecArray | null;
             while ((bm = boldRe.exec(text)) !== null) {
               const s = line.from + bm.index;
@@ -324,13 +428,39 @@ function createLivePreviewPlugin() {
               }
             }
 
+            // Italic *text* (避免误匹配 **粗体** 或转义 \*)
+            const italicRe = /(?<![\\*])\*([^*\n]+)\*(?!\*)/g;
+            let itm: RegExpExecArray | null;
+            while ((itm = italicRe.exec(text)) !== null) {
+              const s = line.from + itm.index;
+              const e = s + itm[0].length;
+              decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-italic' }) });
+              if (!isActiveLine) {
+                decos.push({ from: s, to: s + 1, deco: Decoration.replace({}) });
+                decos.push({ from: e - 1, to: e, deco: Decoration.replace({}) });
+              }
+            }
+
             // Inline code
-            const codeRe = /`([^`\n]+)`/g;
+            const codeRe = /(?<!\\)`([^`\n]+)`/g;
             let cm: RegExpExecArray | null;
             while ((cm = codeRe.exec(text)) !== null) {
               const s = line.from + cm.index;
               const e = s + cm[0].length;
               decos.push({ from: s, to: e, deco: Decoration.mark({ class: 'cm-md-code' }) });
+            }
+
+            // Emoji shortcodes :smile: -> 😄
+            if (!isActiveLine) {
+              const emojiRe = /:([a-zA-Z0-9_+-]{1,32}):/g;
+              let em: RegExpExecArray | null;
+              while ((em = emojiRe.exec(text)) !== null) {
+                const emoji = lookupEmoji(em[1]);
+                if (!emoji) continue;
+                const s = line.from + em.index;
+                const e = s + em[0].length;
+                decos.push({ from: s, to: e, deco: Decoration.replace({ widget: new EmojiWidget(emoji, em[1]) }) });
+              }
             }
 
             // Tags #tag/subtag
@@ -440,7 +570,12 @@ export class MarkdownEditorController {
       { id: 'md_table', action: 'table', shortcut: 'Ctrl+Alt+T' },
       { id: 'md_callout', action: 'callout', shortcut: 'Ctrl+Alt+C' },
       { id: 'md_mermaid', action: 'mermaid', shortcut: 'Ctrl+Alt+G' },
-      { id: 'md_hr', action: 'hr', shortcut: 'Ctrl+Alt+H' }
+      { id: 'md_hr', action: 'hr', shortcut: 'Ctrl+Alt+H' },
+      { id: 'md_footnote', action: 'footnote', shortcut: 'Ctrl+Alt+U' },
+      { id: 'md_deflist', action: 'deflist', shortcut: 'Ctrl+Alt+D' },
+      { id: 'md_headingid', action: 'headingid', shortcut: 'Ctrl+Alt+I' },
+      { id: 'md_emoji', action: 'emoji', shortcut: 'Ctrl+Alt+J' },
+      { id: 'md_linebreak', action: 'linebreak', shortcut: 'Ctrl+Alt+B' }
     ]);
   }
 
@@ -925,10 +1060,33 @@ export class MarkdownEditorController {
           { label: '/highlight 荧光高亮', apply: '==高亮文本==' },
           { label: '/link 双向链接', apply: '[[]]' },
           { label: '/table 表格', apply: '| 列1 | 列2 |\n| :--- | :--- |\n|  |  |' },
+          { label: '/footnote 脚注 [^1]', apply: '[^1]\n\n[^1]: 脚注说明' },
+          { label: '/deflist 定义列表', apply: '术语\n: 术语定义说明' },
+          { label: '/headingid 自定义标题 ID', apply: '### 标题文本 {#custom-id}' },
+          { label: '/emoji Emoji 表情', apply: ':smile:' },
+          { label: '/br 强制换行 <br>', apply: '<br>\n' },
+          { label: '/hr 分隔线', apply: '\n---\n' },
           { label: '/math 数学公式', apply: '$$\nE = mc^2\n$$' },
           { label: '/mermaid 流程图', apply: '```mermaid\nflowchart LR\n  A[节点A] --> B[节点B]\n```' },
           { label: '/date 插入今天日期', apply: new Date().toISOString().slice(0, 10) }
         ]
+      };
+    };
+
+    const emojiCompletion = (ctx: CompletionContext) => {
+      const m = ctx.matchBefore(/:[a-zA-Z0-9_+-]{1,24}/);
+      if (!m) return null;
+      if (m.from > 0 && /[a-zA-Z0-9_:/]/.test(ctx.state.sliceDoc(m.from - 1, m.from))) return null;
+      const q = m.text.slice(1).toLowerCase();
+      const hits = EMOJI_COMPLETION_LIST.filter((item) => item.shortcode.includes(q)).slice(0, 20);
+      if (hits.length === 0) return null;
+      return {
+        from: m.from,
+        options: hits.map((item) => ({
+          label: `${item.emoji} :${item.shortcode}:`,
+          apply: `:${item.shortcode}:`,
+          type: 'text'
+        }))
       };
     };
 
@@ -942,7 +1100,7 @@ export class MarkdownEditorController {
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         markdown({ base: markdownLanguage, codeLanguages: languages }),
-        autocompletion({ override: [wikiCompletion, slashCompletion] }),
+        autocompletion({ override: [wikiCompletion, slashCompletion, emojiCompletion] }),
         EditorView.lineWrapping,
         this.liveCompartment.of(this.mode === 'live' ? createLivePreviewPlugin() : []),
         this.readOnlyCompartment.of(EditorState.readOnly.of(readOnly)),
@@ -1114,6 +1272,11 @@ export class MarkdownEditorController {
       case 'math': this.insertText('\n$$\nE = mc^2\n$$\n'); break;
       case 'mermaid': this.insertText('\n```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n'); break;
       case 'hr': this.insertText('\n---\n'); break;
+      case 'footnote': this.insertFootnoteSmart(); break;
+      case 'deflist': this.insertText('\n术语名称\n: 定义说明\n'); break;
+      case 'headingid': this.insertHeadingIdSmart(); break;
+      case 'emoji': this.insertText(':smile:'); break;
+      case 'linebreak': this.insertText('<br>\n'); break;
       case 'timestamp': {
         const now = new Date();
         const s = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -1207,9 +1370,62 @@ export class MarkdownEditorController {
       .join('');
   }
 
+  private insertFootnoteSmart(): void {
+    if (!this.view) return;
+    if (this.mode === 'reading') this.setViewMode('live');
+    const full = this.view.state.doc.toString();
+    let nextNum = 1;
+    while (full.includes(`[^${nextNum}]`)) nextNum++;
+    const sel = this.view.state.selection.main;
+    const docLen = this.view.state.doc.length;
+    const suffix = `\n\n[^${nextNum}]: 脚注说明`;
+    const refTag = `[^${nextNum}]`;
+    this.view.dispatch({
+      changes: [
+        { from: sel.from, to: sel.to, insert: refTag },
+        { from: docLen, to: docLen, insert: suffix }
+      ],
+      selection: { anchor: sel.from + refTag.length }
+    });
+    this.view.focus();
+  }
+
+  private insertHeadingIdSmart(): void {
+    if (!this.view) return;
+    if (this.mode === 'reading') this.setViewMode('live');
+    const line = this.view.state.doc.lineAt(this.view.state.selection.main.head);
+    if (/^#{1,6}\s+/.test(line.text)) {
+      if (/\{#[^}]+\}\s*$/.test(line.text)) {
+        this.view.focus();
+        return;
+      }
+      const add = ' {#custom-id}';
+      this.view.dispatch({
+        changes: { from: line.to, to: line.to, insert: add },
+        selection: { anchor: line.to + 3, head: line.to + add.length - 1 }
+      });
+    } else {
+      this.insertText('### 标题文本 {#custom-id}');
+    }
+    this.view.focus();
+  }
+
   private async renderReadingView(md: string): Promise<void> {
     let body = md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
 
+    // 1. 提取 Mermaid 块（先于代码块掩码，保留独立渲染）
+    const mermaidBlocks: string[] = [];
+    body = body.replace(/```mermaid\r?\n([\s\S]*?)```/g, (_, code) => {
+      const idx = mermaidBlocks.length;
+      mermaidBlocks.push(code.trim());
+      return `@@MERMAID_${idx}@@`;
+    });
+
+    // 2. 暂存普通围栏代码块，防止内部语法被扩展预处理误改
+    const { masked, blocks: fencedBlocks } = maskFencedCodeBlocks(body);
+    body = masked;
+
+    // 3. 块级数学公式与行内数学公式
     const mathBlocks: string[] = [];
     body = body.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => {
       const idx = mathBlocks.length;
@@ -1218,29 +1434,34 @@ export class MarkdownEditorController {
       return `@@MATHBLOCK_${idx}@@`;
     });
 
-    body = body.replace(/(?<!\$)\$([^\n$]+?)\$(?!\$)/g, (_, expr) => {
+    body = body.replace(/(?<![\\$])\$([^\n$]+?)\$(?!\$)/g, (_, expr) => {
       try { return katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false }); }
       catch { return expr; }
     });
 
-    const mermaidBlocks: string[] = [];
-    body = body.replace(/```mermaid\r?\n([\s\S]*?)```/g, (_, code) => {
-      const idx = mermaidBlocks.length;
-      mermaidBlocks.push(code.trim());
-      return `@@MERMAID_${idx}@@`;
-    });
+    // 4. 扩展语法预处理：脚注定义、自定义标题 ID、定义列表、Emoji 短代码与脚注引用
+    const { body: withoutFnDefs, definitions: footnoteDefs } = extractFootnotes(body);
+    body = preprocessHeadingIds(withoutFnDefs);
+    body = preprocessDefinitionLists(body);
 
     body = body.replace(/\[\[([^\]\|#]+)(?:#([^\]\|]+))?(?:\|([^\]]+))?\]\]/g, (_, target, _head, alias) => {
       const label = (alias || target).trim();
       return `<a class="wikilink" data-target="${target.trim()}">${label}</a>`;
     });
 
-    body = body.replace(/==([^=\n]+)==/g, '<mark>$1</mark>');
+    body = body.replace(/(?<!\\)==([^=\n]+)==/g, '<mark>$1</mark>');
 
+    const inlineExt = preprocessInlineExtensions(body, footnoteDefs);
+    body = unmaskFencedCodeBlocks(inlineExt.text, fencedBlocks);
+
+    // 5. CommonMark + GFM 渲染（支持表格、删除线、任务列表、自动链接、转义字符、换行）
     let html = await marked.parse(body, { gfm: true, breaks: true });
 
     html = html.replace(/<blockquote>\s*<p>\[!(note|tip|info|warning|danger|quote)\]\s*([^\n<]*)/gi,
       (_, type, title) => `<div class="callout callout-${type.toLowerCase()}"><div class="callout-title">${title || type.toUpperCase()}</div><p>`);
+
+    // 6. 后处理：挂载自定义标题 ID、代码块复制头、文末脚注区
+    html = postprocessExtendedHtml(html, footnoteDefs, inlineExt.orderedFootnoteIds);
 
     mathBlocks.forEach((rendered, i) => {
       html = html.replace(`@@MATHBLOCK_${i}@@`, rendered);
@@ -1302,15 +1523,49 @@ export class MarkdownEditorController {
 
   private wireReadingInteractions(): void {
     this.readingInnerEl.addEventListener('click', (e) => {
-      const link = (e.target as HTMLElement).closest('a.wikilink');
-      if (link) {
+      const targetEl = e.target as HTMLElement;
+
+      // 1. 代码块一键复制按钮
+      const copyBtn = targetEl.closest<HTMLButtonElement>('.md-code-copy-btn');
+      if (copyBtn) {
         e.preventDefault();
-        const target = link.getAttribute('data-target');
+        const codeEl = copyBtn.closest('.md-code-wrap')?.querySelector('pre code');
+        const txt = codeEl?.textContent || '';
+        if (txt) {
+          navigator.clipboard?.writeText(txt).then(() => {
+            copyBtn.textContent = '✓ 已复制';
+            window.setTimeout(() => { copyBtn.textContent = '复制'; }, 1400);
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      // 2. 双向链接跳转
+      const wikiLink = targetEl.closest('a.wikilink');
+      if (wikiLink) {
+        e.preventDefault();
+        const target = wikiLink.getAttribute('data-target');
         if (target) {
           hostBridge.postEvent('doc.openWikiLink', {
             targetTitle: target,
             openInNewTab: e.ctrlKey || e.metaKey
           });
+        }
+        return;
+      }
+
+      // 3. 脚注与自定义标题 ID 页内锚点平滑跳转
+      const anchor = targetEl.closest<HTMLAnchorElement>('a[href^="#"]');
+      if (anchor) {
+        e.preventDefault();
+        const jumpId = anchor.getAttribute('data-fn-jump') || decodeURIComponent((anchor.getAttribute('href') || '').slice(1));
+        if (jumpId) {
+          const dest = this.readingInnerEl.querySelector<HTMLElement>(`[id="${CSS.escape(jumpId)}"]`);
+          if (dest) {
+            dest.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            dest.classList.add('md-anchor-flash');
+            window.setTimeout(() => dest.classList.remove('md-anchor-flash'), 1200);
+          }
         }
       }
     });

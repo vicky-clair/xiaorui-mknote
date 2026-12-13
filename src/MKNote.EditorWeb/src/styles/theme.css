@@ -683,14 +683,158 @@ body.theme-dark.bg-paper {
 .cm-md-h1 { font-size: 1.85em; font-weight: 700; line-height: 1.35; }
 .cm-md-h2 { font-size: 1.48em; font-weight: 700; line-height: 1.4; }
 .cm-md-h3 { font-size: 1.24em; font-weight: 600; }
+.cm-md-h4 { font-size: 1.12em; font-weight: 600; }
+.cm-md-h5 { font-size: 1.04em; font-weight: 600; opacity: 0.92; }
+.cm-md-h6 { font-size: 0.96em; font-weight: 600; color: var(--doc-muted); }
+.cm-md-heading-id {
+  font-family: var(--doc-mono);
+  font-size: 0.72em;
+  color: var(--doc-muted);
+  background: var(--doc-surface);
+  border: 1px solid var(--doc-border);
+  border-radius: 4px;
+  padding: 0 5px;
+  font-weight: 400;
+}
 .cm-md-bold { font-weight: 700; }
 .cm-md-italic { font-style: italic; }
+.cm-md-strike { text-decoration: line-through; opacity: 0.72; }
+.cm-md-link {
+  color: var(--doc-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.cm-md-blockquote {
+  border-left: 3px solid var(--doc-border);
+  padding-left: 10px !important;
+  color: var(--doc-muted);
+}
+.cm-md-deflist {
+  padding-left: 18px !important;
+  color: var(--doc-muted);
+}
+.cm-md-hr {
+  border-bottom: 1.5px solid var(--doc-border);
+  color: transparent !important;
+  height: 12px;
+}
+.cm-md-footnote {
+  color: var(--doc-accent);
+  font-size: 0.8em;
+  vertical-align: super;
+  font-weight: 600;
+}
+.cm-md-footnote-def {
+  font-size: 0.92em;
+  color: var(--doc-muted);
+}
+.cm-md-emoji {
+  font-size: 1.08em;
+}
 .cm-md-code {
   font-family: var(--doc-mono);
   font-size: 0.9em;
   background: var(--doc-surface);
   padding: 1px 5px;
   border-radius: 4px;
+}
+
+/* 阅读视图扩展语法样式：定义列表、脚注、代码块复制头、任务列表与锚点高亮 */
+.markdown-body dl.md-deflist {
+  margin: 12px 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--doc-border);
+  background: var(--doc-surface);
+  border-radius: 0 6px 6px 0;
+}
+.markdown-body dl.md-deflist dt {
+  font-weight: 700;
+  margin-top: 6px;
+  color: var(--doc-fg);
+}
+.markdown-body dl.md-deflist dt:first-child { margin-top: 0; }
+.markdown-body dl.md-deflist dd {
+  margin: 2px 0 8px 18px;
+  color: var(--doc-muted);
+}
+.markdown-body sup.md-fn-ref a {
+  color: var(--doc-accent);
+  text-decoration: none;
+  font-weight: 600;
+  padding: 0 2px;
+}
+.markdown-body sup.md-fn-ref a:hover { text-decoration: underline; }
+.markdown-body .md-footnotes {
+  margin-top: 28px;
+  font-size: 0.9em;
+  color: var(--doc-muted);
+}
+.markdown-body .md-footnotes hr {
+  border: none;
+  border-top: 1px solid var(--doc-border);
+  margin: 16px 0 12px;
+}
+.markdown-body .md-footnotes ol {
+  padding-left: 20px;
+  margin: 0;
+}
+.markdown-body .md-footnotes li {
+  margin: 4px 0;
+}
+.markdown-body .md-fn-back {
+  color: var(--doc-accent);
+  text-decoration: none;
+  margin-left: 6px;
+}
+.markdown-body .md-code-wrap {
+  margin: 12px 0;
+  border: 1px solid var(--doc-border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--doc-surface);
+}
+.markdown-body .md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-family: var(--doc-mono);
+  font-size: 11.5px;
+  color: var(--doc-muted);
+  border-bottom: 1px solid var(--doc-border);
+  background: color-mix(in srgb, var(--doc-bg) 88%, var(--doc-fg) 6%);
+}
+.markdown-body .md-code-copy-btn {
+  background: transparent;
+  border: 1px solid var(--doc-border);
+  color: var(--doc-muted);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.markdown-body .md-code-copy-btn:hover {
+  color: var(--doc-fg);
+  border-color: var(--doc-accent);
+}
+.markdown-body .md-code-wrap pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.markdown-body ul li:has(> input[type="checkbox"]) {
+  list-style: none;
+  margin-left: -18px;
+}
+.markdown-body li > input[type="checkbox"] {
+  margin-right: 6px;
+  accent-color: var(--doc-accent);
+}
+.md-anchor-flash {
+  background: color-mix(in srgb, var(--doc-accent) 22%, transparent) !important;
+  border-radius: 4px;
+  transition: background 400ms ease;
 }
 .cm-md-highlight {
   background: var(--doc-highlight);

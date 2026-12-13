@@ -121,30 +121,39 @@ public static class MarkdownShortcutCatalog
 {
     public static List<MarkdownShortcutItem> GetDefaults() =>
     [
-        // 标题与结构
-        new() { Id = "md_h1", Category = "标题与结构", Title = "一级标题 (H1)", Syntax = "# 标题文本", Description = "将当前行设为一级大标题", DefaultShortcut = "Ctrl+1", CommandAction = "h1", Editable = true },
+        // 标题与结构（基本语法）
+        new() { Id = "md_h1", Category = "标题与结构", Title = "一级标题 (H1)", Syntax = "# 标题文本", Description = "将当前行设为一级大标题（支持 H1-H6）", DefaultShortcut = "Ctrl+1", CommandAction = "h1", Editable = true },
         new() { Id = "md_h2", Category = "标题与结构", Title = "二级标题 (H2)", Syntax = "## 标题文本", Description = "将当前行设为二级标题", DefaultShortcut = "Ctrl+2", CommandAction = "h2", Editable = true },
         new() { Id = "md_h3", Category = "标题与结构", Title = "三级标题 (H3)", Syntax = "### 标题文本", Description = "将当前行设为三级标题", DefaultShortcut = "Ctrl+3", CommandAction = "h3", Editable = true },
-        new() { Id = "md_quote", Category = "标题与结构", Title = "引用块", Syntax = "> 引用内容", Description = "将当前行切换为引用格式", DefaultShortcut = "Ctrl+Shift+Q", CommandAction = "quote", Editable = true },
-        new() { Id = "md_hr", Category = "标题与结构", Title = "分隔线", Syntax = "---", Description = "插入水平分隔线", DefaultShortcut = "Ctrl+Alt+H", CommandAction = "hr", Editable = true },
+        new() { Id = "md_quote", Category = "标题与结构", Title = "引用块 (Blockquote)", Syntax = "> 引用内容", Description = "将当前行切换为引用格式", DefaultShortcut = "Ctrl+Shift+Q", CommandAction = "quote", Editable = true },
+        new() { Id = "md_hr", Category = "标题与结构", Title = "分隔线 (Horizontal Rule)", Syntax = "---", Description = "插入水平分隔线（支持 --- / *** / ___）", DefaultShortcut = "Ctrl+Alt+H", CommandAction = "hr", Editable = true },
+        new() { Id = "md_linebreak", Category = "标题与结构", Title = "强制换行 (Line Break)", Syntax = "第一行<br>\\n第二行", Description = "插入硬换行标签 <br>（段间空行分段）", DefaultShortcut = "Ctrl+Alt+B", CommandAction = "linebreak", Editable = true },
 
-        // 行内样式
+        // 行内样式（基本语法）
         new() { Id = "md_bold", Category = "行内样式", Title = "加粗 (Bold)", Syntax = "**文本**", Description = "对选中文本或光标处加粗", DefaultShortcut = "Ctrl+B", CommandAction = "bold", Editable = true },
         new() { Id = "md_italic", Category = "行内样式", Title = "斜体 (Italic)", Syntax = "*文本*", Description = "对选中文本或光标处设为斜体", DefaultShortcut = "Ctrl+I", CommandAction = "italic", Editable = true },
-        new() { Id = "md_strike", Category = "行内样式", Title = "删除线", Syntax = "~~文本~~", Description = "添加删除线标记", DefaultShortcut = "Ctrl+Shift+X", CommandAction = "strike", Editable = true },
+        new() { Id = "md_strike", Category = "行内样式", Title = "删除线 (Strikethrough)", Syntax = "~~文本~~", Description = "添加删除线标记（实时预览与阅读视图均生效）", DefaultShortcut = "Ctrl+Shift+X", CommandAction = "strike", Editable = true },
         new() { Id = "md_highlight", Category = "行内样式", Title = "荧光高亮", Syntax = "==重点内容==", Description = "行内荧光高亮标记", DefaultShortcut = "Ctrl+Shift+H", CommandAction = "highlight", Editable = true },
-        new() { Id = "md_code", Category = "行内样式", Title = "行内代码", Syntax = "`code`", Description = "将选中文本包裹为行内代码", DefaultShortcut = "Ctrl+`", CommandAction = "code", Editable = true },
+        new() { Id = "md_code", Category = "行内样式", Title = "行内代码 (Code)", Syntax = "`code`", Description = "将选中文本包裹为行内代码", DefaultShortcut = "Ctrl+`", CommandAction = "code", Editable = true },
+        new() { Id = "md_escape", Category = "行内样式", Title = "转义字符 (Escaping)", Syntax = "\\* 普通星号", Description = "使用反斜杠 \\ 取消 Markdown 特殊符号解析", DefaultShortcut = "语法输入", CommandAction = "", Editable = false },
 
         // 代码块与列表
-        new() { Id = "md_codeblock", Category = "代码块与列表", Title = "围栏代码块", Syntax = "```lang\\n代码\\n```", Description = "插入带语法高亮的多行代码块", DefaultShortcut = "Ctrl+Shift+C", CommandAction = "codeblock", Editable = true },
-        new() { Id = "md_bullet", Category = "代码块与列表", Title = "无序列表", Syntax = "- 列表项", Description = "插入或切换无序项目符号列表", DefaultShortcut = "Ctrl+Shift+U", CommandAction = "bullet", Editable = true },
-        new() { Id = "md_ordered", Category = "代码块与列表", Title = "有序列表", Syntax = "1. 列表项", Description = "插入编号有序列表", DefaultShortcut = "Ctrl+Shift+O", CommandAction = "ordered", Editable = true },
-        new() { Id = "md_todo", Category = "代码块与列表", Title = "待办任务复选框", Syntax = "- [ ] 待办事项", Description = "插入可勾选的任务列表项", DefaultShortcut = "Ctrl+L", CommandAction = "todo", Editable = true },
+        new() { Id = "md_codeblock", Category = "代码块与列表", Title = "围栏代码块 (Fenced Code)", Syntax = "```lang\\n代码\\n```", Description = "插入带语法高亮与一键复制按钮的多行代码块", DefaultShortcut = "Ctrl+Shift+C", CommandAction = "codeblock", Editable = true },
+        new() { Id = "md_bullet", Category = "代码块与列表", Title = "无序列表 (Unordered)", Syntax = "- 列表项", Description = "插入或切换无序项目符号列表", DefaultShortcut = "Ctrl+Shift+U", CommandAction = "bullet", Editable = true },
+        new() { Id = "md_ordered", Category = "代码块与列表", Title = "有序列表 (Ordered)", Syntax = "1. 列表项", Description = "插入编号有序列表", DefaultShortcut = "Ctrl+Shift+O", CommandAction = "ordered", Editable = true },
+        new() { Id = "md_todo", Category = "代码块与列表", Title = "任务列表 (Task List)", Syntax = "- [ ] 待办事项", Description = "插入可勾选的任务复选框（- [x] 已完成）", DefaultShortcut = "Ctrl+L", CommandAction = "todo", Editable = true },
 
-        // 进阶知识库语法
+        // 扩展语法（速查表全量支持）
+        new() { Id = "md_table", Category = "扩展语法", Title = "表格 (Table)", Syntax = "| 列1 | 列2 |\\n| --- | --- |", Description = "插入标准 GFM 表格（支持左右对齐）", DefaultShortcut = "Ctrl+Alt+T", CommandAction = "table", Editable = true },
+        new() { Id = "md_footnote", Category = "扩展语法", Title = "脚注 (Footnote)", Syntax = "正文[^1]\\n[^1]: 说明", Description = "插入自动编号脚注，阅读视图支持文末汇总与双向跳转", DefaultShortcut = "Ctrl+Alt+U", CommandAction = "footnote", Editable = true },
+        new() { Id = "md_headingid", Category = "扩展语法", Title = "自定义标题 ID", Syntax = "### 标题 {#custom-id}", Description = "为标题绑定自定义锚点 ID，支持 [跳转](#custom-id)", DefaultShortcut = "Ctrl+Alt+I", CommandAction = "headingid", Editable = true },
+        new() { Id = "md_deflist", Category = "扩展语法", Title = "定义列表 (Definition List)", Syntax = "术语\\n: 术语定义", Description = "插入术语与定义列表，阅读视图渲染为语义化 <dl> 卡片", DefaultShortcut = "Ctrl+Alt+D", CommandAction = "deflist", Editable = true },
+        new() { Id = "md_emoji", Category = "扩展语法", Title = "Emoji 表情短代码", Syntax = ":smile: → 😄", Description = "输入 : 自动补全 150+ 离线 Emoji，实时预览与阅读均渲染", DefaultShortcut = "Ctrl+Alt+J", CommandAction = "emoji", Editable = true },
+        new() { Id = "md_autolink", Category = "扩展语法", Title = "自动链接与图片", Syntax = "https://... / ![alt](img)", Description = "直接粘贴网址自动转可点击超链接，图片支持行内预览", DefaultShortcut = "语法输入", CommandAction = "", Editable = false },
+
+        // 双链与进阶知识库语法
         new() { Id = "md_wikilink", Category = "双链与进阶语法", Title = "双向链接 (Wikilink)", Syntax = "[[笔记标题]]", Description = "插入双向链接并自动加入知识图谱", DefaultShortcut = "Ctrl+Shift+L", CommandAction = "wikilink", Editable = true },
-        new() { Id = "md_link", Category = "双链与进阶语法", Title = "超链接", Syntax = "[名称](https://...)", Description = "插入标准 Markdown 网页链接", DefaultShortcut = "Ctrl+Alt+K", CommandAction = "link", Editable = true },
-        new() { Id = "md_table", Category = "双链与进阶语法", Title = "Markdown 表格", Syntax = "| 列1 | 列2 |\\n| --- | --- |", Description = "插入标准 2x2 Markdown 表格", DefaultShortcut = "Ctrl+Alt+T", CommandAction = "table", Editable = true },
+        new() { Id = "md_link", Category = "双链与进阶语法", Title = "超链接 (Link)", Syntax = "[名称](https://...)", Description = "插入标准 Markdown 网页链接或页内锚点 #id", DefaultShortcut = "Ctrl+Alt+K", CommandAction = "link", Editable = true },
         new() { Id = "md_callout", Category = "双链与进阶语法", Title = "提示卡片 (Callout)", Syntax = "> [!tip] 标题\\n> 内容", Description = "插入可视化提示卡片（支持 note/tip/warning/danger）", DefaultShortcut = "Ctrl+Alt+C", CommandAction = "callout", Editable = true },
         new() { Id = "md_math", Category = "双链与进阶语法", Title = "LaTeX 数学公式块", Syntax = "$$\\nE = mc^2\\n$$", Description = "插入 KaTeX 渲染的块级数学公式（行内可用 $x^2$）", DefaultShortcut = "Ctrl+Alt+M", CommandAction = "math", Editable = false },
         new() { Id = "md_mermaid", Category = "双链与进阶语法", Title = "Mermaid 流程图", Syntax = "```mermaid\\nflowchart LR\\n  A-->B\\n```", Description = "插入可实时渲染的 Mermaid 流程图", DefaultShortcut = "Ctrl+Alt+G", CommandAction = "mermaid", Editable = true },

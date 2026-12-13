@@ -138,8 +138,14 @@
       </div>
     </div>
 
-    <!-- Markdown 扩展工具栏（提示卡、公式、流程图、文本处理） -->
+    <!-- Markdown 扩展工具栏（脚注、定义列表、标题ID、Emoji、提示卡、公式、流程图、文本处理） -->
     <div id="md-more-menu" class="toolbar-overflow-bar hidden">
+      <button data-md-action="footnote" data-i18n="ed_footnote" title="插入脚注 [^1]">脚注</button>
+      <button data-md-action="deflist" data-i18n="ed_deflist" title="插入定义列表">定义列表</button>
+      <button data-md-action="headingid" data-i18n="ed_headingid" title="自定义标题 ID {#custom-id}">标题ID</button>
+      <button data-md-action="emoji" data-i18n="ed_emoji" title="插入 Emoji 短代码 (:smile:)">Emoji</button>
+      <button data-md-action="linebreak" data-i18n="ed_linebreak" title="插入强制换行 <br>">换行</button>
+      <span class="sep"></span>
       <button data-md-action="callout" data-i18n="ed_callout">提示卡</button>
       <button data-md-action="math" data-i18n="ed_math">公式</button>
       <button data-md-action="mermaid" data-i18n="ed_mermaid">流程图</button>

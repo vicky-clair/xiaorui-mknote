@@ -29,6 +29,9 @@ public static partial class MarkdownAnalyzer
     [GeneratedRegex(@"^(#{1,6})\s+(.+?)\s*#*$", RegexOptions.Compiled | RegexOptions.Multiline)]
     private static partial Regex HeadingRegex();
 
+    [GeneratedRegex(@"\s+\{#[A-Za-z0-9_\-\u4e00-\u9fff]+\}\s*$", RegexOptions.Compiled)]
+    private static partial Regex HeadingCustomIdRegex();
+
     [GeneratedRegex(@"(?:^|[\s\(（])#([\p{L}\p{N}_][\p{L}\p{N}_/\-]*)", RegexOptions.Compiled)]
     private static partial Regex InlineTagRegex();
 
@@ -69,7 +72,7 @@ public static partial class MarkdownAnalyzer
         for (int i = 0; i < lines.Length; i++)
         {
             var trimmed = lines[i].TrimEnd('\r');
-            if (trimmed.TrimStart().StartsWith("```"))
+            if (trimmed.TrimStart().StartsWith("```") || trimmed.TrimStart().StartsWith("~~~"))
             {
                 inFence = !inFence;
                 continue;
@@ -79,7 +82,8 @@ public static partial class MarkdownAnalyzer
             var hm = HeadingRegex().Match(trimmed);
             if (hm.Success)
             {
-                headings.Add(new HeadingItem(hm.Groups[1].Value.Length, hm.Groups[2].Value.Trim(), i + 1));
+                var headingTitle = HeadingCustomIdRegex().Replace(hm.Groups[2].Value.Trim(), string.Empty).Trim();
+                headings.Add(new HeadingItem(hm.Groups[1].Value.Length, headingTitle, i + 1));
             }
         }
 

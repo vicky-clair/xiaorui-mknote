@@ -31,6 +31,7 @@
                 <ComboBoxItem Content="标题与结构" />
                 <ComboBoxItem Content="行内样式" />
                 <ComboBoxItem Content="代码块与列表" />
+                <ComboBoxItem Content="扩展语法" />
                 <ComboBoxItem Content="双链与进阶语法" />
                 <ComboBoxItem Content="固定快捷键（不可修改）" />
             </ComboBox>
