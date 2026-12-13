@@ -1,7 +1,7 @@
-import { EditorView, gutter, GutterMarker } from '@codemirror/view';
+import { EditorView, ViewPlugin, ViewUpdate } from '@codemirror/view';
 
 /**
- * Markdown 编辑器视觉行信息（每一折行显示出的实际行独立编号 1, 2, 3...）。
+ * Markdown 编辑器视觉行信息（从头开始每一显示行固定编号 1, 2, 3...，点击任何行都不会改变行号数字）。
  */
 export interface MdVisualLineInfo {
   visualNo: number;
@@ -11,6 +11,8 @@ export interface MdVisualLineInfo {
   height: number;
   rectTop: number;
   rectBottom: number;
+  hasDomRect: boolean;
+  fallbackTop: number;
 }
 
 interface VisualRowBox {
@@ -20,15 +22,14 @@ interface VisualRowBox {
   right: number;
 }
 
-interface VisualLineSnapshot {
+export interface VisualLineSnapshot {
   all: MdVisualLineInfo[];
-  byDocLine: Map<number, MdVisualLineInfo[]>;
   curVisualNo: number;
 }
 
-function measureCmLineVisualRows(lineEl: HTMLElement): VisualRowBox[] {
+export function measureDomVisualRows(el: HTMLElement): VisualRowBox[] {
   const rawRects: VisualRowBox[] = [];
-  const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   let node: Node | null;
   while ((node = walker.nextNode())) {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -44,9 +45,9 @@ function measureCmLineVisualRows(lineEl: HTMLElement): VisualRowBox[] {
         }
       }
     } else if (node.nodeType === Node.ELEMENT_NODE) {
-      const el = node as HTMLElement;
-      if (el.tagName === 'IMG' || el.classList.contains('cm-img-inline-wrap')) {
-        const r = el.getBoundingClientRect();
+      const child = node as HTMLElement;
+      if (child.tagName === 'IMG' || child.tagName === 'BR' || child.classList.contains('cm-img-inline-wrap')) {
+        const r = child.getBoundingClientRect();
         if (r.height > 1) {
           rawRects.push({ top: r.top, bottom: r.bottom, left: r.left, right: r.right });
         }
@@ -55,7 +56,7 @@ function measureCmLineVisualRows(lineEl: HTMLElement): VisualRowBox[] {
   }
 
   if (rawRects.length === 0) {
-    const r = lineEl.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
     if (r.height > 1) {
       return [{ top: r.top, bottom: r.bottom, left: r.left, right: r.right }];
     }
@@ -106,7 +107,7 @@ function findCmLineElement(view: EditorView, pos: number): HTMLElement | null {
 }
 
 /**
- * 收集 CodeMirror 6 文档的全部视觉行（按实际折行逐行编号 1, 2, 3...）。
+ * 收集 CodeMirror 6 文档的全部视觉行（仅在 requestMeasure.read 或事件回调中调用，严禁在 update 中调用）。
  */
 export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
   const doc = view.state.doc;
@@ -124,18 +125,22 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
     const inViewport = docLine.to >= vpFrom && docLine.from <= vpTo;
     const cmLineEl = inViewport ? findCmLineElement(view, docLine.from) : null;
 
-    if (cmLineEl && docLine.length > 0) {
-      const rows = measureCmLineVisualRows(cmLineEl);
+    if (cmLineEl) {
+      const rows = docLine.length > 0 ? measureDomVisualRows(cmLineEl) : [];
       if (rows.length <= 1) {
-        const h = Math.max(defaultLH, block.height);
+        const elRect = cmLineEl.getBoundingClientRect();
+        const top = rows[0]?.top ?? elRect.top;
+        const bottom = rows[0]?.bottom ?? Math.max(elRect.top + defaultLH, elRect.bottom);
         const info: MdVisualLineInfo = {
           visualNo: visualNo++,
           docLineNo: lineNo,
           from: docLine.from,
           to: docLine.to,
-          height: h,
-          rectTop: rows[0]?.top ?? 0,
-          rectBottom: rows[0]?.bottom ?? h
+          height: Math.max(18, bottom - top),
+          rectTop: top,
+          rectBottom: bottom,
+          hasDomRect: true,
+          fallbackTop: block.top
         };
         list.push(info);
         all.push(info);
@@ -146,21 +151,19 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
           const pos = hit !== null ? Math.max(starts[r - 1], Math.min(hit, docLine.to)) : starts[r - 1];
           starts.push(pos);
         }
-        const totalRowsHeight = rows.reduce((acc, r) => acc + Math.max(16, r.bottom - r.top), 0);
-        const scale = totalRowsHeight > 0 ? (block.height / totalRowsHeight) : 1;
-
         for (let r = 0; r < rows.length; r++) {
           const from = starts[r];
           const to = r < rows.length - 1 ? Math.max(from, starts[r + 1]) : docLine.to;
-          const h = Math.max(16, (rows[r].bottom - rows[r].top) * scale);
           const info: MdVisualLineInfo = {
             visualNo: visualNo++,
             docLineNo: lineNo,
             from,
             to,
-            height: h,
+            height: Math.max(18, rows[r].bottom - rows[r].top),
             rectTop: rows[r].top,
-            rectBottom: rows[r].bottom
+            rectBottom: rows[r].bottom,
+            hasDomRect: true,
+            fallbackTop: block.top + r * defaultLH
           };
           list.push(info);
           all.push(info);
@@ -177,7 +180,9 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
           to: docLine.to,
           height: eachH,
           rectTop: 0,
-          rectBottom: eachH
+          rectBottom: eachH,
+          hasDomRect: false,
+          fallbackTop: block.top + i * eachH
         };
         list.push(info);
         all.push(info);
@@ -187,7 +192,7 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
     byDocLine.set(lineNo, list);
   }
 
-  // 计算当前光标所在的精确视觉行号
+  // 计算当前光标所在视觉行（仅用于蓝色高亮，绝不改变任何行号数字）
   const head = view.state.selection.main.head;
   const curDocLineNo = doc.lineAt(head).number;
   const curList = byDocLine.get(curDocLineNo) || [];
@@ -199,6 +204,7 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
       const mid = (headCoords.top + headCoords.bottom) / 2;
       let bestDist = Infinity;
       for (const item of curList) {
+        if (!item.hasDomRect) continue;
         const lMid = (item.rectTop + item.rectBottom) / 2;
         const dist = Math.abs(mid - lMid);
         if (dist < bestDist) {
@@ -216,107 +222,112 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
     }
   }
 
-  return { all, byDocLine, curVisualNo };
-}
-
-class VisualLineGutterMarker extends GutterMarker {
-  constructor(
-    private readonly rows: MdVisualLineInfo[],
-    private readonly curVisualNo: number,
-    private readonly relative: boolean
-  ) {
-    super();
-  }
-
-  eq(other: VisualLineGutterMarker): boolean {
-    if (this.relative !== other.relative || this.curVisualNo !== other.curVisualNo || this.rows.length !== other.rows.length) {
-      return false;
-    }
-    for (let i = 0; i < this.rows.length; i++) {
-      if (
-        this.rows[i].visualNo !== other.rows[i].visualNo ||
-        Math.round(this.rows[i].height) !== Math.round(other.rows[i].height)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  toDOM(view: EditorView): HTMLElement {
-    const group = document.createElement('div');
-    group.className = 'cm-vline-group';
-    for (const row of this.rows) {
-      const numEl = document.createElement('div');
-      const isCurrent = row.visualNo === this.curVisualNo;
-      numEl.className = isCurrent ? 'cm-vline-num active' : 'cm-vline-num';
-      numEl.style.height = `${Math.round(row.height)}px`;
-      numEl.style.lineHeight = `${Math.round(row.height)}px`;
-      numEl.textContent = (this.relative && !isCurrent)
-        ? String(Math.abs(row.visualNo - this.curVisualNo))
-        : String(row.visualNo);
-      numEl.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        const safePos = Math.max(0, Math.min(row.from, view.state.doc.length));
-        view.dispatch({
-          selection: { anchor: safePos },
-          effects: EditorView.scrollIntoView(safePos, { y: 'nearest' })
-        });
-        view.focus();
-      });
-      group.appendChild(numEl);
-    }
-    return group;
-  }
-}
-
-class SpacerMarker extends GutterMarker {
-  constructor(private readonly digits: string) {
-    super();
-  }
-  toDOM(): HTMLElement {
-    const el = document.createElement('div');
-    el.className = 'cm-vline-num';
-    el.textContent = this.digits;
-    return el;
-  }
+  return { all, curVisualNo };
 }
 
 /**
- * 创建 CodeMirror 6 视觉行号槽扩展（支持连续绝对行号 1, 2, 3... 与 Vim 相对行号）。
+ * 创建 CodeMirror 6 视觉行号插件（使用官方 requestMeasure 读写分离，彻底规避 UpdateState 冲突；
+ * 始终显示固定连续行号 1, 2, 3...，点击任意行永不改变行号数值）。
  */
-export function createMdVisualLineNumbersExtension(relative: boolean) {
-  let cachedSnapshot: VisualLineSnapshot | null = null;
-  let cachedView: EditorView | null = null;
+export function createMdVisualLineNumbersExtension() {
+  return ViewPlugin.fromClass(
+    class {
+      private readonly gutterEl: HTMLDivElement;
+      private readonly onScroll: () => void;
+      private resizeObserver: ResizeObserver | null = null;
+      private destroyed = false;
 
-  return gutter({
-    class: 'cm-lineNumbers cm-visual-lineNumbers',
-    lineMarkerChange: (update) => {
-      if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged) {
-        cachedSnapshot = null;
-        return true;
+      constructor(private readonly view: EditorView) {
+        this.gutterEl = document.createElement('div');
+        this.gutterEl.className = 'cm-visual-gutter';
+        this.gutterEl.setAttribute('aria-hidden', 'true');
+        this.gutterEl.addEventListener('mousedown', (e) => {
+          const target = (e.target as HTMLElement).closest<HTMLElement>('.cm-vline-num');
+          if (!target) return;
+          e.preventDefault();
+          const pos = parseInt(target.dataset.pos || '0', 10);
+          const safePos = Math.max(0, Math.min(pos, this.view.state.doc.length));
+          this.view.dispatch({
+            selection: { anchor: safePos },
+            effects: EditorView.scrollIntoView(safePos, { y: 'nearest' })
+          });
+          this.view.focus();
+        });
+
+        this.view.scrollDOM.classList.add('has-visual-gutter');
+        this.view.scrollDOM.insertBefore(this.gutterEl, this.view.contentDOM);
+
+        this.onScroll = () => this.scheduleMeasure();
+        this.view.scrollDOM.addEventListener('scroll', this.onScroll, { passive: true });
+
+        if (typeof ResizeObserver !== 'undefined') {
+          this.resizeObserver = new ResizeObserver(() => this.scheduleMeasure());
+          this.resizeObserver.observe(this.view.contentDOM);
+        }
+
+        this.scheduleMeasure();
       }
-      return false;
-    },
-    lineMarker: (view, block) => {
-      if (!cachedSnapshot || cachedView !== view) {
-        cachedSnapshot = collectMdVisualLines(view);
-        cachedView = view;
+
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged || update.geometryChanged) {
+          this.scheduleMeasure();
+        }
       }
-      const docLineNo = view.state.doc.lineAt(block.from).number;
-      const rows = cachedSnapshot.byDocLine.get(docLineNo);
-      if (!rows || rows.length === 0) return null;
-      return new VisualLineGutterMarker(rows, cachedSnapshot.curVisualNo, relative);
-    },
-    initialSpacer: (view) => {
-      const total = Math.max(99, view.state.doc.lines * 2);
-      return new SpacerMarker('9'.repeat(String(total).length));
+
+      private scheduleMeasure() {
+        if (this.destroyed) return;
+        this.view.requestMeasure({
+          read: (view) => {
+            if (this.destroyed) return null;
+            const snap = collectMdVisualLines(view);
+            const gutterRect = this.gutterEl.getBoundingClientRect();
+            const contentHeight = Math.max(view.contentHeight, view.contentDOM.scrollHeight, view.scrollDOM.clientHeight);
+            const scrollTop = view.scrollDOM.scrollTop;
+            const clientHeight = view.scrollDOM.clientHeight;
+            return { snap, gutterTop: gutterRect.top, contentHeight, scrollTop, clientHeight };
+          },
+          write: (data) => {
+            if (!data || this.destroyed) return;
+            const { snap, gutterTop, contentHeight, scrollTop, clientHeight } = data;
+            const minY = scrollTop - 240;
+            const maxY = scrollTop + clientHeight + 240;
+
+            const frag = document.createDocumentFragment();
+            for (const row of snap.all) {
+              const relTop = row.hasDomRect ? (row.rectTop - gutterTop) : row.fallbackTop;
+              if (relTop + row.height < minY || relTop > maxY) continue;
+
+              const el = document.createElement('div');
+              el.className = row.visualNo === snap.curVisualNo ? 'cm-vline-num active' : 'cm-vline-num';
+              el.dataset.pos = String(row.from);
+              el.dataset.line = String(row.visualNo);
+              el.style.top = `${Math.round(relTop)}px`;
+              el.style.height = `${Math.round(row.height)}px`;
+              el.style.lineHeight = `${Math.round(row.height)}px`;
+              el.textContent = String(row.visualNo);
+              frag.appendChild(el);
+            }
+
+            this.gutterEl.style.height = `${Math.round(contentHeight)}px`;
+            this.gutterEl.innerHTML = '';
+            this.gutterEl.appendChild(frag);
+          }
+        });
+      }
+
+      destroy() {
+        this.destroyed = true;
+        this.view.scrollDOM.removeEventListener('scroll', this.onScroll);
+        this.view.scrollDOM.classList.remove('has-visual-gutter');
+        this.resizeObserver?.disconnect();
+        this.gutterEl.remove();
+      }
     }
-  });
+  );
 }
 
 /**
- * 在 Markdown 编辑器中跳转至指定的 1-based 视觉行号（与行号槽 1, 2, 3... 完全一致）。
+ * 在 Markdown 编辑器中跳转至指定的 1-based 视觉行号（与左侧固定行号 1, 2, 3... 完全一致）。
  */
 export function jumpToMdVisualLine(view: EditorView, targetVisualNo: number): { lineNo: number; total: number } {
   const snap = collectMdVisualLines(view);

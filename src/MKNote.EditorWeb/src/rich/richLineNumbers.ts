@@ -360,14 +360,14 @@ export function getCurrentRichLineIndex(editor: Editor, lines: RichLineInfo[]): 
 }
 
 /**
- * 富文本编辑器独立视觉行号槽（每一实际显示行一个行号，支持连续绝对行号与 Vim 相对行号，不污染保存的 HTML 文档）。
+ * 富文本编辑器独立视觉行号槽（每一实际显示行固定编号 1, 2, 3...，点击任何行都不会改变行号数字，不污染保存的 HTML 文档）。
  */
 export class RichLineNumberGutter {
-  private showAbsolute = false;
-  private showRelative = false;
+  private showNumbers = false;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private lastEditor: Editor | null = null;
+  private cachedLines: RichLineInfo[] = [];
 
   constructor(
     private readonly containerEl: HTMLElement,
@@ -380,7 +380,7 @@ export class RichLineNumberGutter {
       if (!target || !this.lastEditor) return;
       e.preventDefault();
       const targetLine = parseInt(target.dataset.line || '1', 10);
-      const lines = collectRichLines(this.lastEditor);
+      const lines = this.cachedLines.length > 0 ? this.cachedLines : collectRichLines(this.lastEditor);
       const info = lines[Math.max(0, Math.min(targetLine - 1, lines.length - 1))];
       if (info) {
         this.lastEditor.chain().focus().setTextSelection(info.from).run();
@@ -398,22 +398,38 @@ export class RichLineNumberGutter {
   }
 
   isVisible(): boolean {
-    return this.showAbsolute || this.showRelative;
+    return this.showNumbers;
   }
 
-  setConfig(showAbsolute: boolean, showRelative: boolean, editor: Editor | null): void {
-    this.showAbsolute = showAbsolute;
-    this.showRelative = showRelative;
+  setConfig(showNumbers: boolean, _showRelative: boolean, editor: Editor | null): void {
+    this.showNumbers = showNumbers;
     this.lastEditor = editor;
 
-    const visible = this.isVisible();
-    this.containerEl.classList.toggle('has-line-numbers', visible);
-    this.gutterEl.classList.toggle('hidden', !visible);
+    this.containerEl.classList.toggle('has-line-numbers', showNumbers);
+    this.gutterEl.classList.toggle('hidden', !showNumbers);
 
-    if (visible && editor) {
+    if (showNumbers && editor) {
       this.scheduleRender(editor);
     } else {
+      this.cachedLines = [];
       this.gutterEl.innerHTML = '';
+    }
+  }
+
+  /** 光标移动/点击某行时仅更新蓝色高亮状态，绝不重排或改变任何行号数字。 */
+  updateActiveHighlight(editor: Editor): void {
+    this.lastEditor = editor;
+    if (!this.isVisible()) return;
+    if (this.cachedLines.length === 0) {
+      this.scheduleRender(editor);
+      return;
+    }
+    const curIdx = getCurrentRichLineIndex(editor, this.cachedLines);
+    const activeLineNo = String(this.cachedLines[curIdx]?.lineNo ?? 1);
+    const nodes = this.gutterEl.children;
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i] as HTMLElement;
+      el.classList.toggle('active', el.dataset.line === activeLineNo);
     }
   }
 
@@ -433,13 +449,13 @@ export class RichLineNumberGutter {
     if (!view || !view.dom) return;
 
     const lines = collectRichLines(editor);
+    this.cachedLines = lines;
     if (lines.length === 0) {
       this.gutterEl.innerHTML = '';
       return;
     }
 
     const curIdx = getCurrentRichLineIndex(editor, lines);
-    const curLineNo = lines[curIdx]?.lineNo ?? 1;
     const wrapRect = this.wrapEl.getBoundingClientRect();
 
     const frag = document.createDocumentFragment();
@@ -449,19 +465,13 @@ export class RichLineNumberGutter {
       const lineHeight = Math.max(18, info.rectBottom - info.rectTop);
 
       const item = document.createElement('div');
-      item.className = 'rich-gutter-num';
-      const isCurrent = i === curIdx;
-      if (isCurrent) item.classList.add('active');
+      item.className = i === curIdx ? 'rich-gutter-num active' : 'rich-gutter-num';
       item.dataset.line = String(info.lineNo);
       item.style.top = `${Math.round(top)}px`;
       item.style.height = `${Math.round(lineHeight)}px`;
       item.style.lineHeight = `${Math.round(lineHeight)}px`;
-
-      if (this.showRelative && !isCurrent) {
-        item.textContent = String(Math.abs(info.lineNo - curLineNo));
-      } else {
-        item.textContent = String(info.lineNo);
-      }
+      // 始终显示固定连续行号 1, 2, 3...，绝不因光标移动而改变数值
+      item.textContent = String(info.lineNo);
 
       frag.appendChild(item);
     }

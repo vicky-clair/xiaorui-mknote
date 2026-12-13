@@ -59,9 +59,7 @@ export interface LineNumberChangeCallback {
 export class RichTextEditorController {
   private editor: Editor | null = null;
   private noteId = '';
-  private vimEnabled = false;
   private showLineNumbers = false;
-  private relativeLineNumbers = false;
   private debounceTimer: number | null = null;
   private statsTimer: number | null = null;
   private suppressEmit = false;
@@ -100,10 +98,10 @@ export class RichTextEditorController {
       vimCallbacks,
       {
         getShowLineNumbers: () => this.showLineNumbers,
-        getRelativeLineNumbers: () => this.relativeLineNumbers,
-        setLineNumbers: (show, relative, notifyHost) => {
-          this.setLineNumbers(show, relative);
-          if (notifyHost) this.onLineNumberChanged?.(show, relative);
+        getRelativeLineNumbers: () => false,
+        setLineNumbers: (show, _relative, notifyHost) => {
+          this.setLineNumbers(show, false);
+          if (notifyHost) this.onLineNumberChanged?.(show, false);
         }
       }
     );
@@ -120,24 +118,20 @@ export class RichTextEditorController {
     if (this.editor) this.lineGutter.scheduleRender(this.editor);
   }
 
-  /** 设置富文本编辑器的文档行号显示（独立开关 + Vim 相对行号）。 */
-  setLineNumbers(showLineNumbers: boolean, relativeLineNumbers: boolean): void {
+  /** 设置富文本编辑器的文档行号显示（始终为固定连续行号 1, 2, 3...，永不随光标变化）。 */
+  setLineNumbers(showLineNumbers: boolean, _relativeLineNumbers = false): void {
     this.showLineNumbers = showLineNumbers;
-    this.relativeLineNumbers = relativeLineNumbers;
-    const effectiveRelative = this.vimEnabled && this.relativeLineNumbers;
-    this.lineGutter.setConfig(this.showLineNumbers, effectiveRelative, this.editor);
+    this.lineGutter.setConfig(this.showLineNumbers, false, this.editor);
   }
 
   setVimConfig(
     enabled: boolean,
     jkEscape: boolean,
-    relativeLineNumbers: boolean,
+    _relativeLineNumbers: boolean,
     customMappings?: { id?: string; mode: string; lhs: string; rhs: string }[]
   ): void {
-    this.vimEnabled = enabled;
-    this.relativeLineNumbers = relativeLineNumbers;
     this.vimEngine.setConfig(enabled, jkEscape, customMappings);
-    this.setLineNumbers(this.showLineNumbers, this.relativeLineNumbers);
+    this.setLineNumbers(this.showLineNumbers, false);
   }
 
   private ensureEditor(): Editor {
@@ -174,7 +168,7 @@ export class RichTextEditorController {
         this.checkSelectedImage(editor);
         this.syncToolbarActiveStates(editor);
         this.scheduleStatsEmit(editor);
-        this.lineGutter.scheduleRender(editor);
+        this.lineGutter.updateActiveHighlight(editor);
       }
     });
     return this.editor;
@@ -315,7 +309,7 @@ export class RichTextEditorController {
     }
     this.suppressEmit = false;
     this.vimEngine.onDocumentLoaded();
-    this.setLineNumbers(this.showLineNumbers, this.relativeLineNumbers);
+    this.setLineNumbers(this.showLineNumbers, false);
     this.scheduleStatsEmit(ed);
   }
 

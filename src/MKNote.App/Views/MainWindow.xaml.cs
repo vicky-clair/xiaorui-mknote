@@ -1765,7 +1765,6 @@ public sealed partial class MainWindow : Window
         var showLineNumbersToggle = new ToggleSwitch { Header = Strings.T("set_show_line_numbers"), IsOn = _settings.ShowLineNumbers };
         var vimToggle = new ToggleSwitch { Header = Strings.T("set_vim"), IsOn = _settings.EnableVimMode };
         var jkToggle = new ToggleSwitch { Header = Strings.T("set_vim_jk"), IsOn = _settings.VimJkEscape };
-        var relLineToggle = new ToggleSwitch { Header = Strings.T("set_vim_rel"), IsOn = _settings.VimRelativeLineNumbers };
 
         var defaultFmtCombo = new ComboBox { Header = Strings.T("set_default_fmt"), HorizontalAlignment = HorizontalAlignment.Stretch };
         defaultFmtCombo.Items.Add("Markdown");
@@ -1798,7 +1797,6 @@ public sealed partial class MainWindow : Window
         sp.Children.Add(showLineNumbersToggle);
         sp.Children.Add(vimToggle);
         sp.Children.Add(jkToggle);
-        sp.Children.Add(relLineToggle);
         sp.Children.Add(autoStartToggle);
         sp.Children.Add(closeToTrayToggle);
         sp.Children.Add(lockOnTrayToggle);
@@ -1899,7 +1897,7 @@ public sealed partial class MainWindow : Window
             _settings.ShowLineNumbers = showLineNumbersToggle.IsOn;
             _settings.EnableVimMode = vimToggle.IsOn;
             _settings.VimJkEscape = jkToggle.IsOn;
-            _settings.VimRelativeLineNumbers = relLineToggle.IsOn;
+            _settings.VimRelativeLineNumbers = false;
             _settings.DefaultNewNoteFormat = defaultFmtCombo.SelectedIndex == 0 ? DocumentFormat.Markdown : DocumentFormat.RichHtml;
             _settings.DefaultMarkdownViewMode = defaultMdModeCombo.SelectedIndex switch
             {
@@ -1942,7 +1940,7 @@ public sealed partial class MainWindow : Window
             enabled = _settings.EnableVimMode,
             jkEscape = _settings.VimJkEscape,
             showLineNumbers = _settings.ShowLineNumbers,
-            relativeLineNumbers = _settings.VimRelativeLineNumbers,
+            relativeLineNumbers = false,
             customMappings = activeCustom
         };
     }
@@ -1951,7 +1949,7 @@ public sealed partial class MainWindow : Window
         SendToEditor("editor.setLineNumbers", new
         {
             showLineNumbers = _settings.ShowLineNumbers,
-            relativeLineNumbers = _settings.VimRelativeLineNumbers
+            relativeLineNumbers = false
         });
 
     /// <summary>

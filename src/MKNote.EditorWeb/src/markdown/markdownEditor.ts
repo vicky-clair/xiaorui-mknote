@@ -12,7 +12,7 @@ import katex from 'katex';
 import mermaid from 'mermaid';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
-import { collectMdVisualLines, createMdVisualLineNumbersExtension, jumpToMdVisualLine } from './mdVisualLineNumbers';
+import { collectMdVisualLines, createMdVisualLineNumbersExtension, jumpToMdVisualLine, measureDomVisualRows } from './mdVisualLineNumbers';
 
 export type MdViewMode = 'live' | 'split' | 'reading';
 
@@ -388,7 +388,11 @@ export class MarkdownEditorController {
   private readonly mdContainer = document.getElementById('md-container')!;
   private readonly cmHost = document.getElementById('md-cm-host')!;
   private readonly readingScrollEl = document.getElementById('md-reading-view')!;
+  private readonly readingWrapEl = document.getElementById('md-reading-wrap')!;
+  private readonly readingGutterEl = document.getElementById('md-reading-gutter')!;
   private readonly readingInnerEl = document.getElementById('md-reading-inner')!;
+  private readingGutterRaf: number | null = null;
+  private readingResizeObserver: ResizeObserver | null = null;
   private readonly toolbarEl = document.getElementById('md-toolbar')!;
   private readonly moreMenuEl = document.getElementById('md-more-menu')!;
   private readonly moreToggleBtn = document.getElementById('btn-md-more')!;
@@ -406,6 +410,14 @@ export class MarkdownEditorController {
     this.wireReadingInteractions();
     this.wireScrollSync();
     this.wireMarkdownShortcuts();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.readingResizeObserver = new ResizeObserver(() => {
+        if (this.showLineNumbers && this.mode === 'reading') {
+          this.scheduleReadingGutterRender();
+        }
+      });
+      this.readingResizeObserver.observe(this.readingInnerEl);
+    }
   }
 
   private loadDefaultMdShortcuts(): void {
@@ -730,15 +742,58 @@ export class MarkdownEditorController {
     this.knownTitles = titles;
   }
 
-  /** 设置 Markdown 编辑器的文档行号显示（独立开关 + Vim 相对行号）。 */
-  setLineNumbers(showLineNumbers: boolean, relativeLineNumbers: boolean): void {
+  /** 设置 Markdown 编辑器的文档行号显示（始终为固定连续视觉行号 1, 2, 3...，永不随光标移动变化）。 */
+  setLineNumbers(showLineNumbers: boolean, _relativeLineNumbers = false): void {
     this.showLineNumbers = showLineNumbers;
-    this.vimConfig = { ...this.vimConfig, relativeLineNumbers };
+    this.vimConfig = { ...this.vimConfig, relativeLineNumbers: false };
     if (this.view) {
       this.view.dispatch({
         effects: this.gutterCompartment.reconfigure(this.buildGutterExtension())
       });
     }
+    this.updateReadingGutterVisibility();
+  }
+
+  private updateReadingGutterVisibility(): void {
+    const showInReading = this.showLineNumbers && this.mode === 'reading';
+    this.readingScrollEl.classList.toggle('has-line-numbers', showInReading);
+    this.readingGutterEl.classList.toggle('hidden', !showInReading);
+    if (showInReading) {
+      this.scheduleReadingGutterRender();
+    } else {
+      this.readingGutterEl.innerHTML = '';
+    }
+  }
+
+  private scheduleReadingGutterRender(): void {
+    if (!this.showLineNumbers || this.mode !== 'reading') return;
+    if (this.readingGutterRaf !== null) cancelAnimationFrame(this.readingGutterRaf);
+    this.readingGutterRaf = requestAnimationFrame(() => {
+      this.readingGutterRaf = null;
+      this.renderReadingGutterNow();
+    });
+  }
+
+  private renderReadingGutterNow(): void {
+    if (!this.showLineNumbers || this.mode !== 'reading' || this.readingScrollEl.classList.contains('hidden')) return;
+    const rows = measureDomVisualRows(this.readingInnerEl);
+    const wrapRect = this.readingWrapEl.getBoundingClientRect();
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const top = r.top - wrapRect.top;
+      const h = Math.max(18, r.bottom - r.top);
+      const item = document.createElement('div');
+      item.className = 'rich-gutter-num';
+      item.style.top = `${Math.round(top)}px`;
+      item.style.height = `${Math.round(h)}px`;
+      item.style.lineHeight = `${Math.round(h)}px`;
+      item.textContent = String(i + 1);
+      frag.appendChild(item);
+    }
+    this.readingGutterEl.style.height = `${Math.max(this.readingInnerEl.scrollHeight, this.readingWrapEl.scrollHeight)}px`;
+    this.readingGutterEl.innerHTML = '';
+    this.readingGutterEl.appendChild(frag);
   }
 
   setVimConfig(cfg: VimConfig): void {
@@ -810,11 +865,8 @@ export class MarkdownEditorController {
   }
 
   private buildGutterExtension() {
-    if (this.vimConfig.enabled && this.vimConfig.relativeLineNumbers) {
-      return createMdVisualLineNumbersExtension(true);
-    }
     if (this.showLineNumbers) {
-      return createMdVisualLineNumbersExtension(false);
+      return createMdVisualLineNumbersExtension();
     }
     return [];
   }
@@ -971,6 +1023,7 @@ export class MarkdownEditorController {
         effects: this.liveCompartment.reconfigure(createLivePreviewPlugin())
       });
     }
+    this.updateReadingGutterVisibility();
   }
 
   getValue(): string {
@@ -1218,6 +1271,7 @@ export class MarkdownEditorController {
         holder.innerHTML = `<pre>${mermaidBlocks[i]}</pre>`;
       }
     }
+    this.updateReadingGutterVisibility();
   }
 
   private wireToolbar(): void {
