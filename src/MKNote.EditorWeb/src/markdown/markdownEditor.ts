@@ -563,53 +563,62 @@ export class MarkdownEditorController {
     Vim.mapCommand('zm', 'action', 'mkCloseAllFolds', {}, { context: 'normal' });
     Vim.mapCommand('zM', 'action', 'mkCloseAllFolds', {}, { context: 'normal' });
 
-    // 2. 系统剪贴板寄存器 "+ 与 "* 桥接
-    const createClipboardRegister = () => {
-      const reg = {
-        keyBuffer: [] as string[],
-        insertModeChanges: [] as any[],
-        searchQueries: [] as string[],
-        linewise: false,
-        blockwise: false,
-        setText: (text?: string, linewise?: boolean, blockwise?: boolean) => {
-          const val = text ?? '';
-          this.clipboardCache = val;
-          reg.linewise = !!linewise;
-          reg.blockwise = !!blockwise;
-          try { navigator.clipboard?.writeText(val).catch(() => {}); } catch { }
-        },
-        pushText: (text: string, linewise?: boolean) => {
-          this.clipboardCache = (this.clipboardCache || '') + text;
-          if (linewise !== undefined) reg.linewise = !!linewise;
-          try { navigator.clipboard?.writeText(this.clipboardCache).catch(() => {}); } catch { }
-        },
-        pushInsertModeChanges: () => {},
-        pushSearchQuery: () => {},
-        clear: () => { this.clipboardCache = ''; reg.linewise = false; reg.blockwise = false; },
-        toString: () => this.clipboardCache
+    // 2. 系统剪贴板寄存器 "+ 与 "* 桥接（'+' 在 codemirror-vim 中已内置，需通过 registerController 安全覆写，切勿调用 defineRegister('+') 以免抛错中断初始化）
+    try {
+      const createClipboardRegister = () => {
+        const reg = {
+          keyBuffer: [] as string[],
+          insertModeChanges: [] as any[],
+          searchQueries: [] as string[],
+          linewise: false,
+          blockwise: false,
+          setText: (text?: string, linewise?: boolean, blockwise?: boolean) => {
+            const val = text ?? '';
+            this.clipboardCache = val;
+            reg.linewise = !!linewise;
+            reg.blockwise = !!blockwise;
+            try { navigator.clipboard?.writeText(val).catch(() => {}); } catch { }
+          },
+          pushText: (text: string, linewise?: boolean) => {
+            this.clipboardCache = (this.clipboardCache || '') + text;
+            if (linewise !== undefined) reg.linewise = !!linewise;
+            try { navigator.clipboard?.writeText(this.clipboardCache).catch(() => {}); } catch { }
+          },
+          pushInsertModeChanges: () => {},
+          pushSearchQuery: () => {},
+          clear: () => { this.clipboardCache = ''; reg.linewise = false; reg.blockwise = false; },
+          toString: () => this.clipboardCache
+        };
+        return reg;
       };
-      return reg;
-    };
-    Vim.defineRegister('+', createClipboardRegister());
-    Vim.defineRegister('*', createClipboardRegister());
+      const rc = Vim.getRegisterController();
+      if (rc?.registers) {
+        rc.registers['+'] = createClipboardRegister();
+        rc.registers['*'] = createClipboardRegister();
+      }
+    } catch { }
 
     // 3. 行号选项 :set nu / nonu / rnu / nornu
-    Vim.defineOption('number', false, 'boolean', ['nu'], (val) => {
-      if (typeof val === 'boolean') {
-        this.setLineNumbers(val, this.vimConfig.relativeLineNumbers);
-        this.onLineNumberChanged?.(val, this.vimConfig.relativeLineNumbers);
-        this.vimCallbacks.onStatusFeedback(val ? ':set number 已开启文档行号' : ':set nonumber 已关闭绝对行号');
-      }
-      return this.showLineNumbers;
-    });
-    Vim.defineOption('relativenumber', false, 'boolean', ['rnu'], (val) => {
-      if (typeof val === 'boolean') {
-        this.setLineNumbers(this.showLineNumbers, val);
-        this.onLineNumberChanged?.(this.showLineNumbers, val);
-        this.vimCallbacks.onStatusFeedback(val ? ':set relativenumber 已开启相对行号' : ':set norelativenumber 已关闭相对行号');
-      }
-      return this.vimConfig.relativeLineNumbers;
-    });
+    try {
+      Vim.defineOption('number', false, 'boolean', ['nu'], (val) => {
+        if (typeof val === 'boolean') {
+          this.setLineNumbers(val, this.vimConfig.relativeLineNumbers);
+          this.onLineNumberChanged?.(val, this.vimConfig.relativeLineNumbers);
+          this.vimCallbacks.onStatusFeedback(val ? ':set number 已开启文档行号' : ':set nonumber 已关闭绝对行号');
+        }
+        return this.showLineNumbers;
+      });
+    } catch { }
+    try {
+      Vim.defineOption('relativenumber', false, 'boolean', ['rnu'], (val) => {
+        if (typeof val === 'boolean') {
+          this.setLineNumbers(this.showLineNumbers, val);
+          this.onLineNumberChanged?.(this.showLineNumbers, val);
+          this.vimCallbacks.onStatusFeedback(val ? ':set relativenumber 已开启相对行号' : ':set norelativenumber 已关闭相对行号');
+        }
+        return this.vimConfig.relativeLineNumbers;
+      });
+    } catch { }
 
     // 4. 完备 Ex 命令（保存、退出、标签页、分屏、帮助、清除高亮、跳转历史）
     Vim.defineEx('write', 'w', () => {
