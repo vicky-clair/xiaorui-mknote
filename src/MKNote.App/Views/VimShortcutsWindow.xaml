@@ -21,8 +21,8 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <StackPanel Spacing="2">
-                <TextBlock Text="Vim 快捷键指南与自定义" FontSize="20" FontWeight="SemiBold" />
-                <TextBlock Text="查看全部 Vim 快捷操作，直接在右侧修改自定义按键映射并立即生效（自动加密保存到本地）" FontSize="12" Opacity="0.65" />
+                <TextBlock x:Name="VimHeaderTitle" Text="Vim 快捷键指南与自定义" FontSize="20" FontWeight="SemiBold" />
+                <TextBlock x:Name="VimHeaderDesc" Text="查看全部 Vim 快捷操作，直接在右侧修改自定义按键映射并立即生效（自动加密保存到本地）" FontSize="12" Opacity="0.65" />
             </StackPanel>
             <ToggleSwitch x:Name="VimEnableToggle"
                           Grid.Column="1"
@@ -72,11 +72,11 @@
                         <ColumnDefinition Width="120" />
                         <ColumnDefinition Width="150" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock Grid.Column="0" Text="分类" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="1" Text="模式" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="2" Text="操作说明" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="3" Text="默认按键" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
-                    <TextBlock Grid.Column="4" Text="自定义按键（可改）" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ColCatText" Grid.Column="0" Text="分类" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ColModeText" Grid.Column="1" Text="模式" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ColDescText" Grid.Column="2" Text="操作说明" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ColDefText" Grid.Column="3" Text="默认按键" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ColCustomText" Grid.Column="4" Text="自定义按键（可改）" FontSize="11.5" FontWeight="SemiBold" Opacity="0.65" VerticalAlignment="Center" />
                 </Grid>
 
                 <!-- Scrollable Rows -->
@@ -131,7 +131,7 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock Grid.Column="0" Text="新增映射:" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock x:Name="AddLabelText" Grid.Column="0" Text="新增映射:" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <ComboBox x:Name="AddModeBox" Grid.Column="1" SelectedIndex="0" HorizontalAlignment="Stretch">
                     <ComboBoxItem Content="normal" />
                     <ComboBoxItem Content="insert" />
@@ -140,16 +140,16 @@
                 <TextBox x:Name="AddLhsBox" Grid.Column="2" PlaceholderText="按键 如 H" FontFamily="Consolas" />
                 <TextBox x:Name="AddRhsBox" Grid.Column="3" PlaceholderText="目标 如 ^" FontFamily="Consolas" />
                 <TextBox x:Name="AddDescBox" Grid.Column="4" PlaceholderText="说明 如 快速跳至行首" />
-                <Button Grid.Column="5" Content="+ 添加" Click="AddCustomMapping_Click" />
+                <Button x:Name="AddMappingBtn" Grid.Column="5" Content="+ 添加" Click="AddCustomMapping_Click" />
             </Grid>
         </Border>
 
         <!-- Footer Buttons -->
         <Grid Grid.Row="4">
-            <Button Content="恢复全部默认快捷键" Click="ResetDefaults_Click" HorizontalAlignment="Left" />
+            <Button x:Name="ResetDefaultsBtn" Content="恢复全部默认快捷键" Click="ResetDefaults_Click" HorizontalAlignment="Left" />
             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-                <Button Content="取消" Click="Cancel_Click" />
-                <Button Content="保存并立即生效" Style="{StaticResource AccentButtonStyle}" Click="Save_Click" />
+                <Button x:Name="CancelBtn" Content="取消" Click="Cancel_Click" />
+                <Button x:Name="SaveBtn" Content="保存并立即生效" Style="{StaticResource AccentButtonStyle}" Click="Save_Click" />
             </StackPanel>
         </Grid>
     </Grid>

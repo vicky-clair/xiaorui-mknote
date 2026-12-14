@@ -29,82 +29,13 @@ export interface RichLineInfo {
   rectBottom: number;
 }
 
-interface VisualRowBox {
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-}
+import { measureDomVisualRows, type VisualRowBox } from '../utils/visualRowMeasure';
 
 /**
- * 将 DOM 元素内所有文本/内联盒子的 ClientRects 按纵坐标聚合成逐个视觉行（解决一段话折成多行只标一个行号的问题）。
+ * 将 DOM 元素内所有文本/内联盒子的 ClientRects 按纵坐标聚合成逐个视觉行（复用共享 visualRowMeasure 模块，DRF-G4）。
  */
 function measureElementVisualRows(el: HTMLElement): VisualRowBox[] {
-  const rawRects: VisualRowBox[] = [];
-
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-  let node: Node | null;
-  while ((node = walker.nextNode())) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      const val = node.nodeValue || '';
-      if (val.length === 0) continue;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const list = range.getClientRects();
-      for (let i = 0; i < list.length; i++) {
-        const r = list[i];
-        if (r.height > 1 && r.width >= 0) {
-          rawRects.push({ top: r.top, bottom: r.bottom, left: r.left, right: r.right });
-        }
-      }
-    } else if (node.nodeType === Node.ELEMENT_NODE) {
-      const tag = (node as HTMLElement).tagName;
-      if (tag === 'IMG' || tag === 'BR') {
-        const r = (node as HTMLElement).getBoundingClientRect();
-        if (r.height > 1) {
-          rawRects.push({ top: r.top, bottom: r.bottom, left: r.left, right: r.right });
-        }
-      }
-    }
-  }
-
-  if (rawRects.length === 0) {
-    const r = el.getBoundingClientRect();
-    if (r.height > 1) {
-      return [{ top: r.top, bottom: r.bottom, left: r.left, right: r.right }];
-    }
-    return [];
-  }
-
-  rawRects.sort((a, b) => a.top - b.top || a.left - b.left);
-
-  const rows: VisualRowBox[] = [];
-  for (const r of rawRects) {
-    const rMid = (r.top + r.bottom) / 2;
-    const rH = r.bottom - r.top;
-    let merged = false;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i];
-      const rowMid = (row.top + row.bottom) / 2;
-      const rowH = row.bottom - row.top;
-      const tol = Math.max(6, Math.min(rH, rowH) * 0.55);
-      if (Math.abs(rMid - rowMid) <= tol) {
-        row.top = Math.min(row.top, r.top);
-        row.bottom = Math.max(row.bottom, r.bottom);
-        row.left = Math.min(row.left, r.left);
-        row.right = Math.max(row.right, r.right);
-        merged = true;
-        break;
-      }
-      if (r.top > row.bottom + 4) break;
-    }
-    if (!merged) {
-      rows.push({ ...r });
-    }
-  }
-
-  rows.sort((a, b) => a.top - b.top);
-  return rows;
+  return measureDomVisualRows(el, false);
 }
 
 /**

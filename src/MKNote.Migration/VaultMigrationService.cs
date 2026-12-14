@@ -64,6 +64,125 @@ public sealed partial class VaultMigrationService(IVaultRepository repo)
     [GeneratedRegex(@"<ul\b(?![^>]*data-type\s*=\s*[""']taskList[""'])[^>]*>(\s*<li\s+data-type=""taskItem""[\s\S]*?)</ul>", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex PlainUlWrappingTaskItemsRegex();
 
+    [GeneratedRegex(@"!\[(?<alt>[^\]]*)\]\((?<url>[^)\r\n]+)\)", RegexOptions.Compiled)]
+    private static partial Regex MdImageLinkRegex();
+
+    /// <summary>
+    /// 选择并导入一个或多个本地 Markdown 文件（.md / .markdown），支持自动识别中文多编码、
+    /// 解析同级相对路径本地图片加密入库并重写链接，写入前严格按标题+格式+全文 SHA-256 判重防重复导入。
+    /// </summary>
+    public async Task<ImportSummary> ImportMarkdownFilesAsync(
+        IEnumerable<string> mdFilePaths,
+        string? targetCategoryId = null,
+        CancellationToken ct = default)
+    {
+        var files = mdFilePaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (files.Count == 0)
+            return new ImportSummary(0, 0, 0, []);
+
+        int notes = 0, skipped = 0, attachments = 0;
+        var warnings = new List<string>();
+        var duplicates = new List<string>();
+        var dedupIndex = await BuildDuplicateIndexAsync(ct);
+
+        foreach (var mdFile in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var ext = Path.GetExtension(mdFile);
+            if (!ext.Equals(".md", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".markdown", StringComparison.OrdinalIgnoreCase))
+            {
+                skipped++;
+                continue;
+            }
+            if (!File.Exists(mdFile))
+            {
+                skipped++;
+                warnings.Add($"{Path.GetFileName(mdFile)}: 文件不存在");
+                continue;
+            }
+
+            try
+            {
+                var rawBytes = await File.ReadAllBytesAsync(mdFile, ct);
+                var content = MknotePackageReader.DecodeTextSmart(rawBytes);
+                var title = Path.GetFileNameWithoutExtension(mdFile);
+                var baseDir = Path.GetDirectoryName(mdFile) ?? string.Empty;
+
+                // 先在内存中将本地相对路径图片解析计算确定性 SHA-256 并重写为安全虚拟链接，再执行严格判重
+                var pendingImages = new List<(string FileName, string Mime, byte[] Bytes)>();
+                var matches = MdImageLinkRegex().Matches(content);
+                if (matches.Count > 0 && !string.IsNullOrEmpty(baseDir))
+                {
+                    var replacements = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (Match m in matches)
+                    {
+                        var rawTarget = m.Groups["url"].Value.Trim();
+                        // 剥离 Markdown 可选尖括号或尾部 title（如 path.png "title"）
+                        var urlPart = rawTarget.StartsWith('<') && rawTarget.Contains('>')
+                            ? rawTarget[1..rawTarget.IndexOf('>')]
+                            : rawTarget.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? rawTarget;
+                        if (string.IsNullOrWhiteSpace(urlPart) ||
+                            replacements.ContainsKey(rawTarget) ||
+                            urlPart.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                            urlPart.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                            urlPart.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var decodedRel = Uri.UnescapeDataString(urlPart).Replace('/', Path.DirectorySeparatorChar);
+                        var candidate = Path.GetFullPath(Path.Combine(baseDir, decodedRel));
+                        if (File.Exists(candidate))
+                        {
+                            var imgBytes = await File.ReadAllBytesAsync(candidate, ct);
+                            var mime = MknotePackageReader.DetectMimeType(imgBytes, candidate);
+                            var sha = ComputeSha256Hex(imgBytes);
+                            pendingImages.Add((Path.GetFileName(candidate), mime, imgBytes));
+                            replacements[rawTarget] = $"https://vault.mknote.local/attachments/{sha}";
+                        }
+                    }
+
+                    if (replacements.Count > 0)
+                    {
+                        content = MdImageLinkRegex().Replace(content, m =>
+                        {
+                            var rawTarget = m.Groups["url"].Value.Trim();
+                            return replacements.TryGetValue(rawTarget, out var secureUrl)
+                                ? $"![{m.Groups["alt"].Value}]({secureUrl})"
+                                : m.Value;
+                        });
+                    }
+                }
+
+                if (await IsExactDuplicateAsync(dedupIndex, DocumentFormat.Markdown, title, content, ct))
+                {
+                    duplicates.Add(title);
+                    continue;
+                }
+
+                var createdNote = await repo.CreateNoteAsync(title, DocumentFormat.Markdown, targetCategoryId, "", ct: ct);
+                foreach (var (fname, mime, imgBytes) in pendingImages)
+                {
+                    await repo.SaveAttachmentAsync(createdNote.Id, fname, mime, imgBytes, isInline: true, ct: ct);
+                    attachments++;
+                }
+
+                await repo.SaveNoteContentAsync(createdNote, content, createRevision: true, revisionReason: "md_import", ct: ct);
+                RegisterInDuplicateIndex(dedupIndex, createdNote, content);
+                notes++;
+            }
+            catch (Exception ex)
+            {
+                skipped++;
+                warnings.Add($"{Path.GetFileName(mdFile)}: {ex.Message}");
+            }
+        }
+
+        return new ImportSummary(0, notes, skipped, warnings, attachments, DuplicateCount: duplicates.Count, DuplicateTitles: duplicates);
+    }
+
     /// <summary>
     /// 递归导入本地 Markdown 文件夹，按原目录树自动建立多级笔记本分类；
     /// 导入前严格比对标题、格式与全文 SHA-256 哈希，已存在完全相同文档时自动跳过并记录重复清单。

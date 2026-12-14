@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using MKNote.Core.Localization;
 using MKNote.Core.Models;
 using Windows.Graphics;
 
@@ -17,7 +18,7 @@ public sealed class MarkdownShortcutRow
     public string Description => Model.Description;
     public string DefaultShortcut => Model.DefaultShortcut;
     public bool Editable => Model.Editable;
-    public string Placeholder => Model.Editable ? "留空用默认" : "固定保护不可改";
+    public string Placeholder => Model.Editable ? Strings.T("vim_ph_editable") : Strings.T("vim_ph_locked");
 
     public string CustomShortcut
     {
@@ -42,6 +43,20 @@ public sealed partial class MarkdownGuideWindow : Window
         if (App.AppIconPath is not null) AppWindow.SetIcon(App.AppIconPath);
         SystemBackdrop = new MicaBackdrop();
         RootGrid.RequestedTheme = theme;
+
+        var lang = settings.Language;
+        Title = Strings.T("md_win_title", lang);
+        HeaderTitle.Text = Strings.T("md_header", lang);
+        HeaderDesc.Text = Strings.T("md_desc", lang);
+        FilterBox.PlaceholderText = Strings.T("md_filter_ph", lang);
+        ColFeatText.Text = Strings.T("md_col_feat", lang);
+        ColSyntaxText.Text = Strings.T("md_col_syntax", lang);
+        ColDescText.Text = Strings.T("md_col_desc", lang);
+        ColDefText.Text = Strings.T("md_col_def", lang);
+        ColCustomText.Text = Strings.T("md_col_custom", lang);
+        ResetDefaultsBtn.Content = Strings.T("md_reset_btn", lang);
+        CancelBtn.Content = Strings.T("dlg_cancel", lang);
+        SaveBtn.Content = Strings.T("md_save_btn", lang);
 
         LoadRows(MarkdownShortcutCatalog.MergeWithSaved(settings.CustomMarkdownShortcuts));
     }
@@ -111,7 +126,7 @@ public sealed partial class MarkdownGuideWindow : Window
             var norm = ShortcutGuard.Normalize(r.Model.EffectiveShortcut);
             if (!string.IsNullOrEmpty(norm) && !seen.Add(norm))
             {
-                ValidationMsg.Text = $"快捷键冲突：「{r.Model.EffectiveShortcut}」被多个 Markdown 命令重复占用。";
+                ValidationMsg.Text = string.Format(Strings.T("md_conflict_fmt"), r.Model.EffectiveShortcut);
                 return;
             }
         }

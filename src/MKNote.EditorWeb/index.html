@@ -87,7 +87,7 @@
       <input type="text" id="rich-find-input" data-i18n-placeholder="ed_find_placeholder" placeholder="查找文本..." />
       <input type="text" id="rich-replace-input" data-i18n-placeholder="ed_replace_placeholder" placeholder="替换为..." />
       <button id="btn-rich-replace-all" data-i18n="ed_replace_all">全部替换</button>
-      <span id="rich-find-status" class="find-status"></span>
+      <span id="rich-find-status" class="find-status" role="status" aria-live="polite"></span>
       <button id="btn-rich-find-close" title="关闭">✕</button>
     </div>
 
@@ -206,7 +206,7 @@
     <div id="slash-menu" class="slash-menu hidden"></div>
 
     <!-- Global Vim Mode Status Bar -->
-    <div id="vim-status-bar" class="vim-status-bar hidden">
+    <div id="vim-status-bar" class="vim-status-bar hidden" role="status" aria-live="polite">
       <span id="vim-mode-pill" class="vim-pill vim-normal">NORMAL</span>
       <span id="vim-key-buf" class="vim-key-buf"></span>
       <input id="vim-cmdline-input" class="vim-cmdline hidden" type="text" spellcheck="false" />

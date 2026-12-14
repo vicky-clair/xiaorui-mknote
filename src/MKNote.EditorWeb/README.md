@@ -21,11 +21,12 @@
 | `src/markdown/mdExtendedSyntax.ts` | Markdown 扩展语法预处理与后处理：围栏代码块掩码保护、脚注（双向跳转）、自定义标题 ID（`{#id}`）、定义列表（`<dl>`）、代码块复制头与离线 Emoji 替换 |
 | `src/markdown/emojiCatalog.ts` | 150+ 常用离线 Emoji 短代码词典与补全数据源 |
 | `src/graph/graphView.ts` | 基于 Canvas 的力导向双链/标签知识图谱视图 |
-| `src/utils/htmlSanitizer.ts` | 离线 HTML 安全净化器（32 项 `SAFE_CSS_PROPERTIES` 白名单、URL 协议与 `srcset` 校验、抗 HTML5 斜杠事件与 CSS 转义） |
+| `src/utils/htmlSanitizer.ts` | 离线 HTML 安全净化器（标签白名单 `SAFE_HTML_TAGS` + 32 项 `SAFE_CSS_PROPERTIES` 白名单、URL 协议与 `srcset` 校验、抗 HTML5 斜杠事件与 CSS 转义） |
+| `src/utils/visualRowMeasure.ts` | 共享视觉行聚类纯函数（`clusterVisualRowBoxes`）与 DOM 视觉折行测量器（`measureDomVisualRows`），供富文本与 Markdown 阅读态行号复用 |
 | `src/utils/vimHelpers.ts` | 无 DOM 纯逻辑 Vim 辅助（固定视觉行号 `:set nu/rnu`、Ex 跳转、安全覆写 `+`/`*` 寄存器与 `DeferredNoteEmitter` 防跨笔记覆写） |
 | `src/utils/wordCount.ts` | 中日英混合字数/词数/段落/行数统计（与后端 `MarkdownAnalyzer` 口径一致） |
 | `src/styles/theme.css` | 浅/深色主题变量、5 套纸张纹理、行号槽、扩展语法卡片、Vim 状态条与 `@media print` PDF 排版样式 |
-| `scripts/run-tests.mjs` & `tests/editorCore.test.ts` | 零新增依赖的 Node 24 `node:test` + `esbuild` 回归测试基座（含 `tsconfig.test.json` 与 `tests/types/node-test.d.ts`，14 项用例） |
+| `scripts/run-tests.mjs` & `tests/editorCore.test.ts` | 零新增依赖的 Node 24 `node:test` + `esbuild` 回归测试基座（含 `tsconfig.test.json` 与 `tests/types/node-test.d.ts`，16 项用例） |
 
 ## 构建与校验命令
 ```powershell

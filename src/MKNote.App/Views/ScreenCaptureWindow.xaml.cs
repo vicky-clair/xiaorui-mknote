@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
 using MKNote.App.Services;
+using MKNote.Core.Localization;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.Graphics.Imaging;
@@ -28,6 +29,8 @@ public sealed partial class ScreenCaptureWindow : Window
     {
         InitializeComponent();
         _buffer = buffer;
+        Title = Strings.T("capture_win_title");
+        InfoText.Text = Strings.T("capture_hint_init");
 
         if (AppWindow.Presenter is OverlappedPresenter p)
         {
@@ -132,7 +135,7 @@ public sealed partial class ScreenCaptureWindow : Window
         SelectionRect.Height = h;
 
         var scale = OverlayRoot.XamlRoot?.RasterizationScale ?? 1.0;
-        InfoText.Text = $"{(int)Math.Round(w * scale)} × {(int)Math.Round(h * scale)} px · 松开鼠标完成截图 · Esc 取消";
+        InfoText.Text = string.Format(Strings.T("capture_hint_drag_fmt"), (int)Math.Round(w * scale), (int)Math.Round(h * scale));
         Canvas.SetLeft(InfoBadge, Math.Max(12, left));
         Canvas.SetTop(InfoBadge, top > 44 ? top - 38 : top + h + 10);
     }

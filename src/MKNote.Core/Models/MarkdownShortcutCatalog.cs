@@ -165,7 +165,16 @@ public static class ShortcutGuard
             return false;
         }
 
-        // 拦截极高危系统组合键
+        // 禁止仅 Shift 搭配字母/数字/空格（会劫持全系统大写字母与正常文本输入，CQR-21）
+        bool isBareShift = modifiers == 0x0004;
+        bool isTypingKey = (virtualKey is >= 'A' and <= 'Z') || (virtualKey is >= '0' and <= '9') || virtualKey == 0x20;
+        if (isBareShift && isTypingKey)
+        {
+            error = $"禁止将裸 Shift 组合「{raw.Trim()}」注册为全局热键，请至少搭配 Ctrl / Alt / Win 修饰键。";
+            return false;
+        }
+
+        // 拦截极高危系统组合键（Alt+F4 / Ctrl+Alt+Delete / Alt+Tab / Alt+Shift+Tab / Ctrl+Shift+Esc / Win+L）
         if (modifiers == 0x0001 && virtualKey == 0x73) // Alt+F4
         {
             error = "禁止将 Alt+F4 注册为全局热键。";
@@ -174,6 +183,21 @@ public static class ShortcutGuard
         if (modifiers == (0x0002 | 0x0001) && virtualKey == 0x2E) // Ctrl+Alt+Delete
         {
             error = "禁止将 Ctrl+Alt+Delete 注册为全局热键。";
+            return false;
+        }
+        if ((modifiers == 0x0001 || modifiers == (0x0001 | 0x0004)) && virtualKey == 0x09) // Alt+Tab / Alt+Shift+Tab
+        {
+            error = "禁止将 Alt+Tab 系统切换键注册为全局热键。";
+            return false;
+        }
+        if (modifiers == (0x0002 | 0x0004) && virtualKey == 0x1B) // Ctrl+Shift+Esc
+        {
+            error = "禁止将 Ctrl+Shift+Esc 任务管理器快捷键注册为全局热键。";
+            return false;
+        }
+        if (modifiers == 0x0008 && virtualKey == 'L') // Win+L
+        {
+            error = "禁止将 Win+L 系统锁屏键注册为全局热键。";
             return false;
         }
 

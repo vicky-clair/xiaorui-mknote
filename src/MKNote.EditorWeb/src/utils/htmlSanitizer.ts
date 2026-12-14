@@ -6,7 +6,18 @@
 const BLOCKED_TAGS = new Set([
   'script', 'iframe', 'object', 'embed', 'applet', 'base', 'meta',
   'link', 'style', 'form', 'noscript', 'template', 'svg', 'math',
-  'audio', 'video', 'source', 'track', 'frame', 'frameset'
+  'audio', 'video', 'source', 'track', 'frame', 'frameset',
+  'dialog', 'marquee', 'textarea', 'select', 'option', 'canvas'
+]);
+
+/** 渲染层严格允许的安全 HTML 排版标签白名单（DRF-G5 / ADR-007）。 */
+const SAFE_HTML_TAGS = new Set([
+  'p', 'br', 'hr', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark', 'sub', 'sup', 'small',
+  'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
+  'a', 'img', 'figure', 'figcaption', 'label', 'section', 'header',
+  'kbd', 'abbr', 'cite', 'q', 'time', 'details', 'summary'
 ]);
 
 const URL_ATTRIBUTES = new Set([
@@ -142,9 +153,9 @@ export function sanitizeHtmlString(rawHtml: string): string {
   let out = String(rawHtml);
 
   // 1. 移除高危成对标签及其内部全部内容
-  out = out.replace(/<(script|iframe|object|embed|applet|style|noscript|template|svg|math|form|frameset)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  out = out.replace(/<(script|iframe|object|embed|applet|style|noscript|template|svg|math|form|frameset|dialog|marquee|textarea|select|option|optgroup|audio|video|canvas)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
   // 2. 移除孤立/自闭合高危标签
-  out = out.replace(/<\/?(script|iframe|object|embed|applet|base|meta|link|style|form|noscript|template|svg|math|frame|frameset)\b[^>]*\/?>/gi, '');
+  out = out.replace(/<\/?(script|iframe|object|embed|applet|base|meta|link|style|form|noscript|template|svg|math|frame|frameset|dialog|marquee|textarea|select|option|optgroup|audio|video|source|track|canvas)\b[^>]*\/?>/gi, '');
   // 3. 移除全部 on* 事件处理器与 srcdoc 属性（兼容 HTML5 合法属性分隔符 `/`）
   out = out.replace(/[\s/]+(?:on[a-z0-9_-]+|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ');
   // 4. 校验 URL 类属性（含 srcset/background/data/ping，先解实体再转义避免 &amp;amp; 双重转义）
@@ -189,6 +200,15 @@ export function sanitizeHtmlForRender(rawHtml: string): string {
       const tag = el.tagName.toLowerCase();
       if (BLOCKED_TAGS.has(tag)) {
         el.remove();
+        continue;
+      }
+      // 严格元素白名单：仅允许安全排版标签、待办 checkbox <input type="checkbox"> 及代码块复制按钮 <button class="md-code-copy">（DRF-G5）
+      const isAllowedCheckbox = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
+      const isAllowedCodeCopyBtn = tag === 'button' && el.classList.contains('md-code-copy');
+      if (!SAFE_HTML_TAGS.has(tag) && !isAllowedCheckbox && !isAllowedCodeCopyBtn) {
+        // 剥离非白名单元素标签但保留其安全纯文本子节点（防丢失普通内容）
+        const textNode = doc.createTextNode(el.textContent || '');
+        el.replaceWith(textNode);
         continue;
       }
 

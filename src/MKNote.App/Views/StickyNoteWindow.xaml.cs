@@ -1,8 +1,10 @@
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using MKNote.Core.Localization;
 using MKNote.Core.Models;
 using Windows.Graphics;
 using Windows.UI;
@@ -27,7 +29,15 @@ public sealed partial class StickyNoteWindow : Window
 
         AppWindow.Resize(new SizeInt32(380, 340));
         if (App.AppIconPath is not null) AppWindow.SetIcon(App.AppIconPath);
-        Title = $"便签 - {note.Title}";
+        Title = $"{Strings.T("sticky_win_prefix")} - {note.Title}";
+        TitleBox.PlaceholderText = Strings.T("sticky_title_ph");
+        ContentBox.PlaceholderText = Strings.T("sticky_body_ph");
+        StatusText.Text = Strings.T("sticky_saved_local");
+        StickyColorHeaderText.Text = Strings.T("sticky_color_header");
+        ToolTipService.SetToolTip(PinToggle, Strings.T("sticky_pin_tip"));
+        AutomationProperties.SetName(PinToggle, Strings.T("sticky_pin_tip"));
+        ToolTipService.SetToolTip(ColorBtn, Strings.T("sticky_color_tip"));
+        AutomationProperties.SetName(ColorBtn, Strings.T("sticky_color_tip"));
 
         _suppressSave = true;
         TitleBox.Text = note.Title;
@@ -78,7 +88,7 @@ public sealed partial class StickyNoteWindow : Window
     private async void ContentBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_suppressSave) return;
-        StatusText.Text = "正在保存...";
+        StatusText.Text = Strings.T("status_saving");
         _saveCts?.Cancel();
         _saveCts = new CancellationTokenSource();
         var token = _saveCts.Token;
@@ -87,7 +97,7 @@ public sealed partial class StickyNoteWindow : Window
         {
             await Task.Delay(350, token);
             await App.Vault.SaveNoteContentAsync(_note, ContentBox.Text, createRevision: false, ct: token);
-            StatusText.Text = $"已保存 {DateTime.Now:HH:mm:ss}";
+            StatusText.Text = string.Format(Strings.T("sticky_saved_fmt"), DateTime.Now.ToString("HH:mm:ss"));
             _onSaved?.Invoke();
         }
         catch (TaskCanceledException) { }

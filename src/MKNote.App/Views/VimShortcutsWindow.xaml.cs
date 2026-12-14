@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using MKNote.Core.Localization;
 using MKNote.Core.Models;
 using Windows.Graphics;
 
@@ -17,7 +18,7 @@ public sealed class VimShortcutRow
     public string Description => Model.Description;
     public string DefaultKeys => Model.DefaultKeys;
     public bool Editable => Model.Editable;
-    public string Placeholder => Model.Editable ? "留空用默认" : "固定保护不可改";
+    public string Placeholder => Model.Editable ? Strings.T("vim_ph_editable") : Strings.T("vim_ph_locked");
 
     public string CustomKeys
     {
@@ -43,6 +44,27 @@ public sealed partial class VimShortcutsWindow : Window
         if (App.AppIconPath is not null) AppWindow.SetIcon(App.AppIconPath);
         SystemBackdrop = new MicaBackdrop();
         RootGrid.RequestedTheme = theme;
+
+        var lang = settings.Language;
+        Title = Strings.T("vim_win_title", lang);
+        VimHeaderTitle.Text = Strings.T("vim_header", lang);
+        VimHeaderDesc.Text = Strings.T("vim_desc", lang);
+        VimEnableToggle.OffContent = Strings.T("vim_off", lang);
+        VimEnableToggle.OnContent = Strings.T("vim_on", lang);
+        FilterBox.PlaceholderText = Strings.T("vim_filter_ph", lang);
+        ColCatText.Text = Strings.T("vim_col_cat", lang);
+        ColModeText.Text = Strings.T("vim_col_mode", lang);
+        ColDescText.Text = Strings.T("vim_col_desc", lang);
+        ColDefText.Text = Strings.T("vim_col_def", lang);
+        ColCustomText.Text = Strings.T("vim_col_custom", lang);
+        AddLabelText.Text = Strings.T("vim_add_label", lang);
+        AddLhsBox.PlaceholderText = Strings.T("vim_add_lhs_ph", lang);
+        AddRhsBox.PlaceholderText = Strings.T("vim_add_rhs_ph", lang);
+        AddDescBox.PlaceholderText = Strings.T("vim_add_desc_ph", lang);
+        AddMappingBtn.Content = Strings.T("vim_add_btn", lang);
+        ResetDefaultsBtn.Content = Strings.T("vim_reset_btn", lang);
+        CancelBtn.Content = Strings.T("dlg_cancel", lang);
+        SaveBtn.Content = Strings.T("vim_save_btn", lang);
 
         VimEnableToggle.IsOn = settings.EnableVimMode;
         if (!string.IsNullOrWhiteSpace(initialQuery) && FilterBox is not null)
@@ -158,9 +180,9 @@ public sealed partial class VimShortcutsWindow : Window
     {
         var dlg = new ContentDialog
         {
-            Title = "受保护的固定快捷键",
+            Title = Strings.T("vim_protected_title"),
             Content = message,
-            CloseButtonText = "知道了",
+            CloseButtonText = Strings.T("dlg_ok"),
             XamlRoot = RootGrid.XamlRoot
         };
         await dlg.ShowAsync();

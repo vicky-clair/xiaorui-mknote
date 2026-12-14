@@ -27,11 +27,11 @@
                      VerticalAlignment="Center" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
                 <ToggleButton x:Name="PinToggle" Content="📌" ToolTipService.ToolTip="窗口置顶" Click="PinToggle_Click" Padding="6,2" />
-                <Button Content="🎨" ToolTipService.ToolTip="切换便签背景色" Padding="6,2">
+                <Button x:Name="ColorBtn" Content="🎨" ToolTipService.ToolTip="切换便签背景色" Padding="6,2">
                     <Button.Flyout>
                         <Flyout>
                             <StackPanel Spacing="6">
-                                <TextBlock Text="便签背景色" FontWeight="SemiBold" FontSize="12" />
+                                <TextBlock x:Name="StickyColorHeaderText" Text="便签背景色" FontWeight="SemiBold" FontSize="12" />
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <Button Background="#FFFBE6" Width="26" Height="26" CornerRadius="13" Tag="#FFFBE6" Click="StickyColor_Click" />
                                     <Button Background="#EDF7EE" Width="26" Height="26" CornerRadius="13" Tag="#EDF7EE" Click="StickyColor_Click" />

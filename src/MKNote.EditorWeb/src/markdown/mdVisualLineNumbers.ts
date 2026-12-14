@@ -15,12 +15,9 @@ export interface MdVisualLineInfo {
   fallbackTop: number;
 }
 
-interface VisualRowBox {
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-}
+import { measureDomVisualRows as measureSharedVisualRows, type VisualRowBox } from '../utils/visualRowMeasure';
+
+export type { VisualRowBox };
 
 export interface VisualLineSnapshot {
   all: MdVisualLineInfo[];
@@ -28,68 +25,7 @@ export interface VisualLineSnapshot {
 }
 
 export function measureDomVisualRows(el: HTMLElement): VisualRowBox[] {
-  const rawRects: VisualRowBox[] = [];
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-  let node: Node | null;
-  while ((node = walker.nextNode())) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      const val = node.nodeValue || '';
-      if (!val) continue;
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const list = range.getClientRects();
-      for (let i = 0; i < list.length; i++) {
-        const r = list[i];
-        if (r.height > 1 && r.width >= 0) {
-          rawRects.push({ top: r.top, bottom: r.bottom, left: r.left, right: r.right });
-        }
-      }
-    } else if (node.nodeType === Node.ELEMENT_NODE) {
-      const child = node as HTMLElement;
-      if (child.tagName === 'IMG' || child.tagName === 'BR' || child.classList.contains('cm-img-inline-wrap')) {
-        const r = child.getBoundingClientRect();
-        if (r.height > 1) {
-          rawRects.push({ top: r.top, bottom: r.bottom, left: r.left, right: r.right });
-        }
-      }
-    }
-  }
-
-  if (rawRects.length === 0) {
-    const r = el.getBoundingClientRect();
-    if (r.height > 1) {
-      return [{ top: r.top, bottom: r.bottom, left: r.left, right: r.right }];
-    }
-    return [];
-  }
-
-  rawRects.sort((a, b) => a.top - b.top || a.left - b.left);
-
-  const rows: VisualRowBox[] = [];
-  for (const r of rawRects) {
-    const rMid = (r.top + r.bottom) / 2;
-    const rH = r.bottom - r.top;
-    let merged = false;
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const row = rows[i];
-      const rowMid = (row.top + row.bottom) / 2;
-      const rowH = row.bottom - row.top;
-      const tol = Math.max(6, Math.min(rH, rowH) * 0.55);
-      if (Math.abs(rMid - rowMid) <= tol) {
-        row.top = Math.min(row.top, r.top);
-        row.bottom = Math.max(row.bottom, r.bottom);
-        row.left = Math.min(row.left, r.left);
-        row.right = Math.max(row.right, r.right);
-        merged = true;
-        break;
-      }
-      if (r.top > row.bottom + 4) break;
-    }
-    if (!merged) rows.push({ ...r });
-  }
-
-  rows.sort((a, b) => a.top - b.top);
-  return rows;
+  return measureSharedVisualRows(el, true);
 }
 
 function findCmLineElement(view: EditorView, pos: number): HTMLElement | null {
@@ -276,7 +212,9 @@ export function createMdVisualLineNumbersExtension() {
 
       private scheduleMeasure() {
         if (this.destroyed) return;
+        // 传入固定 key: this 使 CodeMirror 6 自动合并同一动画帧内来自 update/scroll/ResizeObserver 的重复测量（CQR-27）
         this.view.requestMeasure({
+          key: this,
           read: (view) => {
             if (this.destroyed) return null;
             const snap = collectMdVisualLines(view);

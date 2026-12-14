@@ -3,6 +3,7 @@ using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -477,33 +478,48 @@ public sealed partial class MainWindow : Window
         MenuNewSticky.Text = Strings.T("new_sticky");
         SearchBox.PlaceholderText = Strings.T("search_placeholder");
 
-        ToolTipService.SetToolTip(CaptureBtn, Strings.T("tip_screenshot"));
-        ToolTipService.SetToolTip(InsertImgBtn, Strings.T("tip_insert_image"));
-        ToolTipService.SetToolTip(BgColorBtn, Strings.T("tip_bg"));
-        ToolTipService.SetToolTip(MoreMenuBtn, Strings.T("tip_more"));
-        ToolTipService.SetToolTip(ExportNoteBtn, Strings.T("tip_export_note"));
-        ToolTipService.SetToolTip(CopyNoteToBtn, Strings.T("tip_copy_to"));
-        ToolTipService.SetToolTip(MoveNoteToBtn, Strings.T("tip_move_to"));
-        ToolTipService.SetToolTip(PinNoteToggle, Strings.T("tip_pin"));
-        ToolTipService.SetToolTip(StarNoteToggle, Strings.T("tip_star"));
-        ToolTipService.SetToolTip(DeleteNoteBtn, Strings.T("tip_delete"));
-        ToolTipService.SetToolTip(AddCatBtn, Strings.T("tip_new_notebook"));
+        static void SetTipAndA11y(DependencyObject target, string text)
+        {
+            ToolTipService.SetToolTip(target, text);
+            AutomationProperties.SetName(target, text);
+        }
+
+        SetTipAndA11y(ToggleNavBtn, Strings.T("tip_toggle_nav"));
+        SetTipAndA11y(CaptureBtn, Strings.T("tip_screenshot"));
+        SetTipAndA11y(InsertImgBtn, Strings.T("tip_insert_image"));
+        SetTipAndA11y(BgColorBtn, Strings.T("tip_bg"));
+        SetTipAndA11y(RightPanelToggle, Strings.T("tip_right_panel"));
+        SetTipAndA11y(MoreMenuBtn, Strings.T("tip_more"));
+        SetTipAndA11y(ExportNoteBtn, Strings.T("tip_export_note"));
+        SetTipAndA11y(CopyNoteToBtn, Strings.T("tip_copy_to"));
+        SetTipAndA11y(MoveNoteToBtn, Strings.T("tip_move_to"));
+        SetTipAndA11y(PinNoteToggle, Strings.T("tip_pin"));
+        SetTipAndA11y(StarNoteToggle, Strings.T("tip_star"));
+        SetTipAndA11y(DeleteNoteBtn, Strings.T("tip_delete"));
+        SetTipAndA11y(AddCatBtn, Strings.T("tip_new_notebook"));
 
         MenuSyncItem.Text = Strings.T("menu_sync");
         MenuVimGuideItem.Text = Strings.T("menu_vim_guide");
         MenuMdGuideItem.Text = Strings.T("menu_md_guide");
         EncryptMenuItem.Text = Strings.T("menu_encrypt_note");
+        MenuStickyCurrentItem.Text = Strings.T("menu_sticky_current");
         MenuHistoryItem.Text = Strings.T("menu_history");
         MenuGraphItem.Text = Strings.T("nav_graph");
+        MenuThemeSub.Text = Strings.T("menu_theme");
+        MenuBackupSub.Text = Strings.T("menu_backup_sub");
         MenuBackupItem.Text = Strings.T("menu_backup");
+        MenuOpenVaultFolderItem.Text = Strings.T("menu_open_vault_folder");
         MenuImportObsItem.Text = Strings.T("menu_import_obs");
+        MenuImportMknoteItem.Text = Strings.T("menu_import_mknote");
         MenuImportLegacyItem.Text = Strings.T("menu_import_legacy");
+        MenuImportHtmlFolderItem.Text = Strings.T("menu_import_html");
         MenuExportCurrentItem.Text = Strings.T("menu_export_current");
         MenuExportPdfItem.Text = Strings.T("menu_export_pdf");
         HeaderExportNativeItem.Text = Strings.T("menu_export_current");
         HeaderExportPdfItem.Text = Strings.T("menu_export_pdf");
         MenuExportObsItem.Text = Strings.T("menu_export_obs");
         MenuLockItem.Text = Strings.T("menu_lock");
+        MenuAppLockCfgItem.Text = Strings.T("menu_app_lock_cfg");
         MenuSettingsItem.Text = Strings.T("menu_settings");
         MenuExitItem.Text = Strings.T("tray_exit");
 
@@ -518,7 +534,7 @@ public sealed partial class MainWindow : Window
         FilterAllBtn.Content = _settings.Language == "en-US" ? "All" : _settings.Language == "ja-JP" ? "すべて" : "全部";
         FilterRichBtn.Content = Strings.T("nav_rich");
         EmptyTrashBtn.Content = Strings.T("btn_empty_trash");
-        ToolTipService.SetToolTip(MultiSelectToggleBtn, Strings.T("tip_multi_select"));
+        SetTipAndA11y(MultiSelectToggleBtn, Strings.T("tip_multi_select"));
         BatchSelectAllBtn.Content = Strings.T("batch_select_all");
         BatchInvertBtn.Content = Strings.T("batch_invert");
         BatchRestoreBtn.Content = Strings.T("batch_restore");
@@ -552,7 +568,7 @@ public sealed partial class MainWindow : Window
 
         UpdateWordCountDisplay(_lastWordStats);
         UpdateVimQuickButtonLabel();
-        SendToEditor("editor.setLocale", new { dict = Strings.GetEditorLocaleDictionary(_settings.Language) });
+        SendToEditor("editor.setLocale", new { dict = Strings.GetEditorLocaleDictionary(_settings.Language), lang = _settings.Language });
     }
 
     /// <summary>
@@ -665,9 +681,32 @@ public sealed partial class MainWindow : Window
 
     private async Task InitWebViewAsync()
     {
-        var userDataDir = Path.Combine(App.Vault.VaultRootPath, ".webview2_cache");
-        var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, userDataDir, null);
-        await EditorWebView.EnsureCoreWebView2Async(env);
+        try
+        {
+            var userDataDir = Path.Combine(App.Vault.VaultRootPath, ".webview2_cache");
+            var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, userDataDir, null);
+            await EditorWebView.EnsureCoreWebView2Async(env);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException
+            or System.Runtime.InteropServices.COMException
+            || ex.GetType().Name.Contains("WebView2RuntimeNotFound", StringComparison.OrdinalIgnoreCase))
+        {
+            // 精简版 Windows 10 缺失 WebView2 Runtime 时给出清晰离线安装指引，绝不静默白屏（CQR-29）
+            App.WriteRotatedLog("crash.log", $"[WebView2Init] {ex.GetType().Name}: {ex.Message}");
+            StatusLeftText.Text = Strings.T("err_webview2_missing_status");
+            if (ShellRoot.XamlRoot is not null)
+            {
+                var dlg = new ContentDialog
+                {
+                    Title = Strings.T("err_webview2_missing_title"),
+                    Content = Strings.T("err_webview2_missing_desc"),
+                    CloseButtonText = Strings.T("dlg_close"),
+                    XamlRoot = ShellRoot.XamlRoot
+                };
+                await dlg.ShowAsync();
+            }
+            return;
+        }
 
         var core = EditorWebView.CoreWebView2;
         core.Settings.IsStatusBarEnabled = false;
@@ -787,7 +826,7 @@ public sealed partial class MainWindow : Window
             {
                 case "editor.ready":
                     _editorReady = true;
-                    SendToEditor("editor.setLocale", new { dict = Strings.GetEditorLocaleDictionary(_settings.Language) });
+                    SendToEditor("editor.setLocale", new { dict = Strings.GetEditorLocaleDictionary(_settings.Language), lang = _settings.Language });
                     PushSystemFontsToEditor();
                     PushGlobalBackgroundImageToEditor();
                     PushLineNumbersToEditor();
@@ -2137,8 +2176,33 @@ public sealed partial class MainWindow : Window
             : new ToggleSwitch { Header = Strings.T("set_autostart"), IsOn = AutoStartService.IsEnabled() };
         var closeToTrayToggle = new ToggleSwitch { Header = Strings.T("set_close_tray"), IsOn = _settings.CloseToTray };
         var minimizeToTrayToggle = new ToggleSwitch { Header = Strings.T("set_minimize_tray"), IsOn = _settings.MinimizeToTray };
-        var lockOnTrayToggle = new ToggleSwitch { Header = "隐藏到托盘 / 最小化时自动锁定保险库", IsOn = _settings.LockOnMinimize };
+        var lockOnTrayToggle = new ToggleSwitch { Header = Strings.T("set_lock_on_minimize"), IsOn = _settings.LockOnMinimize };
         var autoBackupToggle = new ToggleSwitch { Header = Strings.T("set_auto_backup"), IsOn = _settings.EnableAutoBackup };
+        var autoBackupScopeHint = new TextBlock
+        {
+            Text = Strings.T("set_backup_scope_hint"),
+            FontSize = 11.5,
+            Opacity = 0.72,
+            TextWrapping = TextWrapping.Wrap
+        };
+        var hotKeyShowHideBox = new TextBox
+        {
+            Header = Strings.T("set_hk_show_hide"),
+            Text = _settings.HotKeyShowHide ?? string.Empty,
+            PlaceholderText = "Ctrl+Alt+M"
+        };
+        var hotKeyNewNoteBox = new TextBox
+        {
+            Header = Strings.T("set_hk_new_note"),
+            Text = _settings.HotKeyNewNote ?? string.Empty,
+            PlaceholderText = "Ctrl+Alt+N"
+        };
+        var hotKeySearchBox = new TextBox
+        {
+            Header = Strings.T("set_hk_search"),
+            Text = _settings.HotKeySearch ?? string.Empty,
+            PlaceholderText = "Ctrl+Alt+F"
+        };
         var autoBackupHoursBox = new NumberBox
         {
             Header = Strings.T("set_auto_backup_hours"),
@@ -2180,7 +2244,7 @@ public sealed partial class MainWindow : Window
         defaultFmtCombo.Items.Add(Strings.T("nav_rich"));
         defaultFmtCombo.SelectedIndex = _settings.DefaultNewNoteFormat == DocumentFormat.Markdown ? 0 : 1;
 
-        var defaultMdModeCombo = new ComboBox { Header = "Markdown 默认视图", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var defaultMdModeCombo = new ComboBox { Header = Strings.T("set_default_md_mode"), HorizontalAlignment = HorizontalAlignment.Stretch };
         defaultMdModeCombo.Items.Add(Strings.T("ed_live_preview"));
         defaultMdModeCombo.Items.Add(Strings.T("ed_split_preview"));
         defaultMdModeCombo.Items.Add(Strings.T("ed_reading"));
@@ -2212,10 +2276,15 @@ public sealed partial class MainWindow : Window
         sp.Children.Add(minimizeToTrayToggle);
         sp.Children.Add(lockOnTrayToggle);
         sp.Children.Add(autoBackupToggle);
+        sp.Children.Add(autoBackupScopeHint);
         sp.Children.Add(autoBackupHoursBox);
         sp.Children.Add(autoBackupMaxBox);
         sp.Children.Add(customBackupDirBox);
         sp.Children.Add(pickBackupDirBtn);
+        sp.Children.Add(new TextBlock { Text = Strings.T("set_global_hotkeys_header"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        sp.Children.Add(hotKeyShowHideBox);
+        sp.Children.Add(hotKeyNewNoteBox);
+        sp.Children.Add(hotKeySearchBox);
 
         // 便携模式下提供可选 MKP2 强口令信封保护（原位无损重封装 vault.key，不重置数据库）
         PasswordBox? portableNewPwdBox = null;
@@ -2319,6 +2388,9 @@ public sealed partial class MainWindow : Window
             _settings.AutoBackupIntervalHours = double.IsNaN(autoBackupHoursBox.Value) ? 24 : Math.Clamp((int)autoBackupHoursBox.Value, 1, 720);
             _settings.MaxBackupCount = double.IsNaN(autoBackupMaxBox.Value) ? 15 : Math.Clamp((int)autoBackupMaxBox.Value, 1, 100);
             _settings.CustomBackupDir = string.IsNullOrWhiteSpace(customBackupDirBox.Text) ? null : customBackupDirBox.Text.Trim();
+            _settings.HotKeyShowHide = hotKeyShowHideBox.Text.Trim();
+            _settings.HotKeyNewNote = hotKeyNewNoteBox.Text.Trim();
+            _settings.HotKeySearch = hotKeySearchBox.Text.Trim();
             _settings.ShowLineNumbers = showLineNumbersToggle.IsOn;
             _settings.EnableVimMode = vimToggle.IsOn;
             _settings.VimJkEscape = jkToggle.IsOn;
@@ -2342,7 +2414,9 @@ public sealed partial class MainWindow : Window
                 await LoadNoteIntoEditorAsync(_currentNote);
             await RefreshNoteListAsync(_currentNote?.Id);
             StartAutoBackupScheduler();
-            StatusLeftText.Text = customStatusMessage ?? $"✓ {Strings.T("dlg_save")}";
+            ApplyGlobalHotKeys();
+            if (customStatusMessage is not null || !StatusLeftText.Text.StartsWith("⚠️", StringComparison.Ordinal))
+                StatusLeftText.Text = customStatusMessage ?? $"✓ {Strings.T("dlg_save")}";
         }
     }
 
@@ -3080,41 +3154,37 @@ public sealed partial class MainWindow : Window
 
     private static void LogSyncError(Exception ex)
     {
-        try
-        {
-            var logDir = App.ResolveLogDirectory();
-            Directory.CreateDirectory(logDir);
-            var logPath = Path.Combine(logDir, "sync.log");
-            File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] AutoSync Error: {ex.GetType().Name}: {ex.Message}\n");
-        }
-        catch { }
+        App.WriteRotatedLog("sync.log", $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] AutoSync Error: {ex.GetType().Name}: {ex.Message}\r\n");
     }
 
     private void OpenVaultFolder_Click(object sender, RoutedEventArgs e) =>
         Process.Start(new ProcessStartInfo(App.Vault.VaultRootPath) { UseShellExecute = true });
 
-    private async void ImportMarkdownFolder_Click(object sender, RoutedEventArgs e)
+    private async void ImportMarkdownFiles_Click(object sender, RoutedEventArgs e)
     {
-        var picker = new FolderPicker();
+        var picker = new FileOpenPicker();
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        picker.FileTypeFilter.Add("*");
-        var folder = await picker.PickSingleFolderAsync();
-        if (folder is null) return;
+        picker.FileTypeFilter.Add(".md");
+        picker.FileTypeFilter.Add(".markdown");
+        var files = await picker.PickMultipleFilesAsync();
+        if (files is null || files.Count == 0) return;
 
-        StatusLeftText.Text = "正在扫描并导入 Markdown 文件夹（自动检测重复文档）...";
+        var paths = files.Select(f => f.Path).ToList();
+        var targetCatId = _selectedCategoryId;
+        StatusLeftText.Text = string.Format(Strings.T("status_importing_md_files"), paths.Count);
         ImportSummary res;
         Interlocked.Increment(ref _activeMigrationCount);
         try
         {
-            res = await Task.Run(() => App.Migration.ImportMarkdownFolderAsync(folder.Path));
+            res = await Task.Run(() => App.Migration.ImportMarkdownFilesAsync(paths, targetCatId));
         }
         finally
         {
             Interlocked.Decrement(ref _activeMigrationCount);
         }
-        StatusLeftText.Text = FormatImportStatus("Markdown 文件夹", res);
+        StatusLeftText.Text = FormatImportStatus(Strings.T("import_md_files_label"), res);
         await RefreshAllListsAsync();
-        await ShowImportResultDialogIfNeededAsync("Markdown 文件夹导入结果", res);
+        await ShowImportResultDialogIfNeededAsync(Strings.T("import_md_files_title"), res);
     }
 
     private async void ExportMarkdownFolder_Click(object sender, RoutedEventArgs e)

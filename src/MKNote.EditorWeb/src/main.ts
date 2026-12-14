@@ -224,16 +224,22 @@ function applyGlobalBackgroundImage(url: string | null | undefined, fit: string 
   }
 }
 
-/** 热更新编辑器界面三语文案（文本、Tooltip 提示与输入框占位符）。 */
-function applyLocale(dict: Record<string, string>): void {
+/** 热更新编辑器界面三语文案（文本、Tooltip/无障碍 aria-label、输入框占位符与文档语言属性）。 */
+function applyLocale(dict: Record<string, string>, lang?: string): void {
   if (!dict) return;
+  if (lang) {
+    document.documentElement.lang = lang;
+  }
   document.querySelectorAll('[data-i18n]').forEach((el) => {
     const key = el.getAttribute('data-i18n');
     if (key && dict[key]) el.textContent = dict[key];
   });
   document.querySelectorAll('[data-i18n-title]').forEach((el) => {
     const key = el.getAttribute('data-i18n-title');
-    if (key && dict[key]) (el as HTMLElement).title = dict[key];
+    if (key && dict[key]) {
+      (el as HTMLElement).title = dict[key];
+      el.setAttribute('aria-label', dict[key]);
+    }
   });
   document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
     const key = el.getAttribute('data-i18n-placeholder');
@@ -289,7 +295,7 @@ hostBridge.onMessage((msg) => {
       break;
 
     case 'editor.setLocale':
-      applyLocale(p.dict || p);
+      applyLocale(p.dict || p, typeof p.lang === 'string' ? p.lang : undefined);
       break;
 
     case 'editor.setSystemFonts':

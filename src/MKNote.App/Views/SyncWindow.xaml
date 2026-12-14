@@ -14,8 +14,8 @@
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Spacing="4">
-            <TextBlock Text="端到端加密同步（AES-256-GCM · 支持群晖 Synology NAS / WebDAV）" FontSize="18" FontWeight="SemiBold" />
-            <TextBlock Text="所有笔记正文、截图、图片与附件在离开本机前均经 AES-256-GCM 加密，群晖 NAS / WebDAV 仅存储密文，支持增量极速同步与冲突副本自动保留。"
+            <TextBlock x:Name="SyncHeaderText" Text="端到端加密同步（AES-256-GCM · 支持群晖 Synology NAS / WebDAV）" FontSize="18" FontWeight="SemiBold" />
+            <TextBlock x:Name="SyncDescText" Text="所有笔记正文、截图、图片与附件在离开本机前均经 AES-256-GCM 加密，群晖 NAS / WebDAV 仅存储密文，支持增量极速同步与冲突副本自动保留。"
                        FontSize="12" Opacity="0.68" TextWrapping="Wrap" />
         </StackPanel>
 
@@ -91,7 +91,7 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="📖 当前同步方式的使用方法" FontSize="14" FontWeight="SemiBold" />
+                    <TextBlock x:Name="GuideTitleText" Grid.Row="0" Text="📖 当前同步方式的使用方法" FontSize="14" FontWeight="SemiBold" />
                     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                         <TextBlock x:Name="GuideText" FontSize="12.5" LineHeight="22" TextWrapping="Wrap" IsTextSelectionEnabled="True" Opacity="0.88" />
                     </ScrollViewer>

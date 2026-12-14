@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using MKNote.Core.Localization;
 using MKNote.Core.Models;
 
 namespace MKNote.App.Services;
@@ -55,13 +56,19 @@ internal sealed class GlobalHotKeyService : IDisposable
         var warnings = new List<string>();
         if (_disposed || !_subclassAttached) return warnings;
 
-        TryRebind(HotKeyIdShowHide, "显示/隐藏主窗体", showHide, warnings);
-        TryRebind(HotKeyIdNewNote, "全局新建笔记", newNote, warnings);
-        TryRebind(HotKeyIdSearch, "全局搜索", search, warnings);
+        var seenCombos = new Dictionary<(uint Mods, uint Vk), string>();
+        TryRebind(HotKeyIdShowHide, Strings.T("hk_show_hide"), showHide, seenCombos, warnings);
+        TryRebind(HotKeyIdNewNote, Strings.T("hk_new_note"), newNote, seenCombos, warnings);
+        TryRebind(HotKeyIdSearch, Strings.T("hk_search"), search, seenCombos, warnings);
         return warnings;
     }
 
-    private void TryRebind(int id, string label, string? rawHotKey, List<string> warnings)
+    private void TryRebind(
+        int id,
+        string label,
+        string? rawHotKey,
+        Dictionary<(uint Mods, uint Vk), string> seenCombos,
+        List<string> warnings)
     {
         if (string.IsNullOrWhiteSpace(rawHotKey))
         {
@@ -75,6 +82,14 @@ internal sealed class GlobalHotKeyService : IDisposable
             warnings.Add($"{label}（{rawHotKey}）：{parseErr}");
             return;
         }
+
+        // 三槽重复热键预检，避免误报“被其他程序占用”（CQR-21）
+        if (seenCombos.TryGetValue((mods, vk), out var conflictOwner))
+        {
+            warnings.Add(string.Format(Strings.T("hk_conflict_dup"), label, rawHotKey.Trim(), conflictOwner));
+            return;
+        }
+        seenCombos[(mods, vk)] = label;
 
         // 若与现有绑定一致则跳过重复注册
         if (_registered.TryGetValue(id, out var prev) && prev.Modifiers == mods && prev.VirtualKey == vk)
@@ -99,7 +114,7 @@ internal sealed class GlobalHotKeyService : IDisposable
             _registered.Remove(id);
         }
 
-        warnings.Add($"{label}热键「{rawHotKey.Trim()}」已被其他程序占用");
+        warnings.Add(string.Format(Strings.T("hk_conflict_os"), label, rawHotKey.Trim()));
     }
 
     private nint SubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)

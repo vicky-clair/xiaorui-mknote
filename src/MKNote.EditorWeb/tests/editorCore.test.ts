@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { hostBridge } from '../src/bridge/hostBridge';
 import { computeWordCountStats } from '../src/utils/wordCount';
+import { clusterVisualRowBoxes } from '../src/utils/visualRowMeasure';
 import { escapeHtml, sanitizeHtmlForRender, sanitizeHtmlString, sanitizeInlineStyle, sanitizeUrl } from '../src/utils/htmlSanitizer';
 import { DeferredNoteEmitter, installClipboardRegisters, parseVimSetLineNumberOption, resolveVimTargetVisualLine, type VimRegisterControllerLike, type VimRegisterLike } from '../src/utils/vimHelpers';
 import { EMOJI_COMPLETION_LIST, lookupEmoji } from '../src/markdown/emojiCatalog';
@@ -218,5 +219,29 @@ describe('MKNote.EditorWeb Markdown 扩展语法、离线 Emoji 与字数统计'
     assert.strictEqual(stats.wordStyleTotal, 6);
 
     assert.doesNotThrow(() => hostBridge.postEvent('test.ping', { ok: true }));
+  });
+
+  it('clusterVisualRowBoxes 按视觉折行正确聚类同行盒并过滤空矩形 (DRF-G4)', () => {
+    const rows = clusterVisualRowBoxes([
+      { top: 100, bottom: 122, left: 0, right: 80 },
+      { top: 102, bottom: 124, left: 82, right: 142 }, // 同视觉行合并
+      { top: 100, bottom: 100, left: 0, right: 50 },   // 零高度过滤
+      { top: 130, bottom: 154, left: 0, right: 90 },   // 第二视觉行
+      { top: 162, bottom: 184, left: 0, right: 40 }    // 第三视觉行
+    ]);
+    assert.strictEqual(rows.length, 3);
+    assert.strictEqual(rows[0].top, 100);
+    assert.strictEqual(rows[0].bottom, 124);
+    assert.strictEqual(rows[1].top, 130);
+    assert.strictEqual(rows[2].top, 162);
+  });
+
+  it('htmlSanitizer 严格过滤 dialog/marquee/textarea 等非白名单危险标签 (NVR-ENH-05)', () => {
+    const dirty = '<p>安全文本</p><dialog open>弹窗劫持</dialog><textarea>注入</textarea><marquee>滚动</marquee>';
+    const clean = sanitizeHtmlString(dirty);
+    assert.match(clean, /安全文本/);
+    assert.doesNotMatch(clean, /<dialog/i);
+    assert.doesNotMatch(clean, /<textarea/i);
+    assert.doesNotMatch(clean, /<marquee/i);
   });
 });

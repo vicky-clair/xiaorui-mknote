@@ -1217,6 +1217,144 @@ public sealed class CoreAndStorageTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Strings_AllThreeLanguages_HaveIdenticalKeySets()
+    {
+        var zh = new HashSet<string>(Strings.GetKeys("zh-CN"), StringComparer.Ordinal);
+        var en = new HashSet<string>(Strings.GetKeys("en-US"), StringComparer.Ordinal);
+        var ja = new HashSet<string>(Strings.GetKeys("ja-JP"), StringComparer.Ordinal);
+
+        Assert.NotEmpty(zh);
+        Assert.True(zh.SetEquals(en), "en-US keys mismatch: missing=" + string.Join(",", zh.Except(en)) + " extra=" + string.Join(",", en.Except(zh)));
+        Assert.True(zh.SetEquals(ja), "ja-JP keys mismatch: missing=" + string.Join(",", zh.Except(ja)) + " extra=" + string.Join(",", ja.Except(zh)));
+    }
+
+    [Fact]
+    public async Task ImportMarkdownFiles_SingleAndMultiSelect_WithLocalImagesAndStrictDedup()
+    {
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+        var mig = new MKNote.Migration.VaultMigrationService(repo);
+        var cats = await repo.GetCategoriesAsync();
+
+        var srcDir = Path.Combine(_tempVault, "md_files_src");
+        var imgDir = Path.Combine(srcDir, "assets");
+        Directory.CreateDirectory(imgDir);
+
+        var pngBytes = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82 };
+        await File.WriteAllBytesAsync(Path.Combine(imgDir, "pic.png"), pngBytes);
+
+        var md1 = Path.Combine(srcDir, "first.md");
+        var md2 = Path.Combine(srcDir, "second.markdown");
+        var txtIgnored = Path.Combine(srcDir, "ignored.txt");
+        await File.WriteAllTextAsync(md1, "# First Note\n\n![cover](assets/pic.png)\n\nHello multi-file import.", Encoding.UTF8);
+        await File.WriteAllTextAsync(md2, "# Second Note\n\nSecond markdown content.", Encoding.UTF8);
+        await File.WriteAllTextAsync(txtIgnored, "Not a markdown file", Encoding.UTF8);
+
+        // 1. 一次多选导入两个 .md/.markdown 文件（忽略非 md 文件），校验内嵌本地图片被加密入库并重写 URL
+        var summary1 = await mig.ImportMarkdownFilesAsync([md1, md2, txtIgnored], cats[0].Id);
+        Assert.Equal(2, summary1.NotesImported);
+        Assert.Equal(0, summary1.DuplicateCount);
+        Assert.Equal(1, summary1.AttachmentsImported);
+
+        var notes = await repo.QueryNotesAsync(new NoteQueryFilter());
+        var importedFirst = notes.First(n => n.Title == "first");
+        var contentFirst = await repo.ReadNoteContentAsync(importedFirst);
+        Assert.Contains("https://vault.mknote.local/attachments/", contentFirst);
+        Assert.DoesNotContain("assets/pic.png", contentFirst);
+
+        // 2. 再次单选导入 first.md 应严格判定重复并跳过
+        var summary2 = await mig.ImportMarkdownFilesAsync([md1], cats[0].Id);
+        Assert.Equal(0, summary2.NotesImported);
+        Assert.Equal(1, summary2.DuplicateCount);
+        Assert.Contains("first", summary2.DuplicateTitles ?? []);
+    }
+
+    [Fact]
+    public async Task ImportLegacyDbAsync_ImportsNotesAndSkipsDuplicates()
+    {
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+        var mig = new MKNote.Migration.VaultMigrationService(repo);
+
+        var legacyDbPath = Path.Combine(_tempVault, "legacy_plain.db");
+        await using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyDbPath}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE Categories (id INTEGER PRIMARY KEY, ParentID INTEGER, Name TEXT, IsDeleted INTEGER DEFAULT 0);
+                CREATE TABLE Notes (id INTEGER PRIMARY KEY, CategoryID INTEGER, Name TEXT, Tags TEXT, ContentSummary TEXT, IsEncrypted INTEGER DEFAULT 0, IsDeleted INTEGER DEFAULT 0);
+                INSERT INTO Categories (id, ParentID, Name, IsDeleted) VALUES (1, 0, '历史分类', 0);
+                INSERT INTO Notes (id, CategoryID, Name, Tags, ContentSummary, IsEncrypted, IsDeleted) VALUES (1, 1, '旧库笔记A', '标签1,标签2', '旧版笔记摘要内容 A', 0, 0);
+                INSERT INTO Notes (id, CategoryID, Name, Tags, ContentSummary, IsEncrypted, IsDeleted) VALUES (2, 1, '旧库笔记B', '', '旧版笔记摘要内容 B', 0, 0);
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+
+        var sum1 = await mig.ImportLegacyDbAsync(legacyDbPath);
+        Assert.Equal(2, sum1.NotesImported);
+        Assert.Equal(0, sum1.DuplicateCount);
+
+        // 再次导入同一旧库：严格 SHA-256 判重应全部跳过
+        var sum2 = await mig.ImportLegacyDbAsync(legacyDbPath);
+        Assert.Equal(0, sum2.NotesImported);
+        Assert.Equal(2, sum2.DuplicateCount);
+    }
+
+    [Fact]
+    public void ShortcutGuard_GlobalHotKey_RejectsBareShiftAndHighRiskSystemCombos()
+    {
+        // 合法组合键通过
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Alt+M", out var mods, out var vk, out _));
+        Assert.Equal(0x0003u, mods); // MOD_ALT (1) | MOD_CONTROL (2)
+        Assert.Equal((uint)'M', vk);
+
+        // 纯 Shift+字母 / Shift+数字 / Shift+Space 会吞掉正常打字，必须拒绝
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Shift+A", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Shift+1", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Shift+Space", out _, out _, out _));
+        // Shift+F10 属于功能键，允许注册
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Shift+F10", out _, out _, out _));
+
+        // 系统高危热键必须拒绝
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Alt+Tab", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Alt+Shift+Tab", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Shift+Esc", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Win+L", out _, out _, out _));
+    }
+
+    [Fact]
+    public void BoundedSearchCache_EvictsByCharBudgetWhenEntriesBelowCap()
+    {
+        // 条目上限 100 但总字符预算仅 1024（单条阈值 512）
+        var cache = new BoundedSearchCache(maxEntries: 100, maxTotalChars: 1024);
+        cache.Set("a", "s1", new string('A', 400));
+        cache.Set("b", "s2", new string('B', 400));
+        cache.Set("c", "s3", new string('C', 400));
+
+        // 写入第 3 条后总字符超 1024，最旧的 a 必须被淘汰且 TotalChars <= 1024
+        Assert.False(cache.TryGet("a", "s1", out _));
+        Assert.True(cache.TryGet("b", "s2", out _));
+        Assert.True(cache.TryGet("c", "s3", out _));
+        Assert.True(cache.TotalChars <= 1024);
+    }
+
+    [Fact]
+    public void VimShortcutCatalog_MergeWithSaved_FiltersDeprecatedRnu()
+    {
+        var saved = new List<VimKeyMapping>
+        {
+            new() { Id = "vim_set_rnu", Category = "标签与行号", Description = "old", Mode = "command", DefaultKeys = ":set rnu", CustomKeys = ":rnu", Editable = true },
+            new() { Id = "user_custom_1", Category = "自定义映射", Description = "跳行首", Mode = "normal", DefaultKeys = "^", CustomKeys = "H", ActionTarget = "^", Editable = true }
+        };
+
+        var merged = VimShortcutCatalog.MergeWithSaved(saved);
+        Assert.DoesNotContain(merged, m => m.Id == "vim_set_rnu");
+        Assert.Contains(merged, m => m.Id == "user_custom_1" && m.CustomKeys == "H");
+    }
+
     private sealed class DelegateHttpMessageHandler(Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> responder)
         : System.Net.Http.HttpMessageHandler
     {

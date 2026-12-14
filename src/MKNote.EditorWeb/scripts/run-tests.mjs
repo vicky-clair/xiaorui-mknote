@@ -51,7 +51,7 @@ try {
       format: 'esm',
       target: 'node22',
       sourcemap: false,
-      logLevel: 'silent'
+      logLevel: 'warning'
     });
     builtFiles.push(outFile);
   }
@@ -60,6 +60,9 @@ try {
     stdio: 'inherit',
     env: { ...process.env, CI: 'true' }
   });
+  if (run.error) {
+    console.error('[run-tests] Failed to launch node --test:', run.error);
+  }
   exitCode = run.status ?? 1;
 } finally {
   try {

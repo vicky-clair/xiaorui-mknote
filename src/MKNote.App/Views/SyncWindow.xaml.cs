@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using MKNote.Core.Localization;
 using MKNote.Core.Models;
 using MKNote.Sync;
 using Windows.Graphics;
@@ -48,7 +49,35 @@ public sealed partial class SyncWindow : Window
             _activeCts = null;
         };
 
+        ApplyLocalization();
         LoadFromSettings(settings.Sync ?? new SyncSettings());
+    }
+
+    private void ApplyLocalization()
+    {
+        var lang = _settings.Language;
+        Title = Strings.T("sync_win_title", lang);
+        SyncHeaderText.Text = Strings.T("sync_header", lang);
+        SyncDescText.Text = Strings.T("sync_desc", lang);
+        ProviderCombo.Header = Strings.T("sync_provider", lang);
+        EndpointBox.Header = Strings.T("sync_endpoint", lang);
+        BrowseFolderBtn.Content = Strings.T("sync_browse", lang);
+        RemotePathBox.Header = Strings.T("sync_remote_path", lang);
+        UsernameBox.Header = Strings.T("sync_user", lang);
+        PasswordBox.Header = Strings.T("sync_pwd", lang);
+        SelfSignedCertCheck.Content = Strings.T("sync_self_signed", lang);
+        E2eeToggle.Header = Strings.T("sync_e2ee_header", lang);
+        E2eeToggle.OnContent = Strings.T("sync_e2ee_on", lang);
+        E2eeToggle.OffContent = Strings.T("sync_e2ee_off", lang);
+        E2eePassBox.Header = Strings.T("sync_e2ee_pwd", lang);
+        SyncModeCombo.Header = Strings.T("sync_mode", lang);
+        AutoSyncCombo.Header = Strings.T("sync_auto", lang);
+        GuideTitleText.Text = Strings.T("sync_guide_title", lang);
+        SyncStatusText.Text = Strings.T("sync_ready", lang);
+        TestConnBtn.Content = Strings.T("sync_btn_test", lang);
+        SyncNowBtn.Content = Strings.T("sync_btn_now", lang);
+        CancelSyncBtn.Content = Strings.T("dlg_cancel", lang);
+        SaveCloseBtn.Content = Strings.T("sync_btn_save_close", lang);
     }
 
     private void LoadFromSettings(SyncSettings sync)
@@ -95,7 +124,7 @@ public sealed partial class SyncWindow : Window
 
         if (sync.LastSyncTimeUtc.HasValue)
         {
-            SyncStatusText.Text = $"上次同步：{sync.LastSyncTimeUtc.Value.LocalDateTime:yyyy-MM-dd HH:mm:ss} · {sync.LastSyncSummary}";
+            SyncStatusText.Text = $"{Strings.T("sync_last_prefix", _settings.Language)}{sync.LastSyncTimeUtc.Value.LocalDateTime:yyyy-MM-dd HH:mm:ss} · {sync.LastSyncSummary}";
         }
 
         UpdateProviderUi();
@@ -114,16 +143,13 @@ public sealed partial class SyncWindow : Window
     private void UpdateSyncModeHint()
     {
         if (SyncModeHintText is null) return;
+        var lang = _settings.Language;
         SyncModeHintText.Text = SelectedSyncMode switch
         {
-            EncryptedSyncService.ModeMergeKeepBoth =>
-                "保守合并模式：两端新增与修改双向合并，冲突自动保留副本；彻底删除不会清理远端文件，最大限度防止误删。",
-            EncryptedSyncService.ModeLocalMaster =>
-                "单向镜像备份：严格以本机数据为准上传到远端，并自动清理远端多余或此前已删除的残留文件，绝不从远端拉回覆盖本机。",
-            EncryptedSyncService.ModeRemoteMaster =>
-                "云端恢复模式：从远端完整拉取笔记与图片覆盖本机，并同步应用远端删除记录；绝不向远端上传或删除远端文件。",
-            _ =>
-                "多设备默认模式：双向增量同步，双端同时改动自动保留冲突副本；本机彻底删除/清空回收站会通过加密墓碑同步清理远端，不会再次复活。"
+            EncryptedSyncService.ModeMergeKeepBoth => Strings.T("sync_mode_hint_merge", lang),
+            EncryptedSyncService.ModeLocalMaster => Strings.T("sync_mode_hint_local", lang),
+            EncryptedSyncService.ModeRemoteMaster => Strings.T("sync_mode_hint_remote", lang),
+            _ => Strings.T("sync_mode_hint_bi", lang)
         };
     }
 
@@ -200,7 +226,7 @@ public sealed partial class SyncWindow : Window
     {
         if (_activeCts is null || _activeCts.IsCancellationRequested) return;
         CancelSyncBtn.IsEnabled = false;
-        SyncStatusText.Text = "正在取消当前操作...";
+        SyncStatusText.Text = Strings.T("sync_canceling", _settings.Language);
         _activeCts.Cancel();
     }
 
@@ -212,7 +238,7 @@ public sealed partial class SyncWindow : Window
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
 
-        SetBusy(true, "正在测试连接与读写权限...");
+        SetBusy(true, Strings.T("sync_testing", _settings.Language));
         try
         {
             await Task.Run(async () =>
@@ -240,21 +266,21 @@ public sealed partial class SyncWindow : Window
                 }
                 else
                 {
-                    SyncStatusText.Text = "✅ 连接成功！已验证远端目录可正常读取与写入。";
+                    SyncStatusText.Text = Strings.T("sync_test_ok", _settings.Language);
                 }
             }
             else
             {
-                SyncStatusText.Text = "✅ 连接成功！已验证远端目录可正常读取与写入。";
+                SyncStatusText.Text = Strings.T("sync_test_ok", _settings.Language);
             }
         }
         catch (OperationCanceledException)
         {
-            if (!_isClosed) SyncStatusText.Text = "⚠️ 已取消连接测试。";
+            if (!_isClosed) SyncStatusText.Text = Strings.T("sync_test_canceled", _settings.Language);
         }
         catch (Exception ex)
         {
-            if (!_isClosed) SyncStatusText.Text = $"❌ 连接失败：{FormatExceptionMessage(ex)}";
+            if (!_isClosed) SyncStatusText.Text = string.Format(Strings.T("sync_test_fail", _settings.Language), FormatExceptionMessage(ex));
         }
         finally
         {
@@ -267,15 +293,16 @@ public sealed partial class SyncWindow : Window
         var cfg = CollectSettings();
         if (cfg.SyncMode is EncryptedSyncService.ModeLocalMaster or EncryptedSyncService.ModeRemoteMaster)
         {
+            var lang = _settings.Language;
             var confirmText = cfg.SyncMode == EncryptedSyncService.ModeLocalMaster
-                ? "当前策略为「以本地为主（单向镜像备份）」：\n本机内容将覆盖远端，且远端存在但本机已不存在的残留文件将被清理。是否继续？"
-                : "当前策略为「以远端为主（从云端恢复）」：\n远端笔记将覆盖本机同名笔记并同步应用远端删除记录（不修改远端数据）。是否继续？";
+                ? Strings.T("sync_confirm_local", lang)
+                : Strings.T("sync_confirm_remote", lang);
             var confirmDlg = new ContentDialog
             {
-                Title = "确认单向同步策略",
+                Title = Strings.T("sync_confirm_title", lang),
                 Content = confirmText,
-                PrimaryButtonText = "确认执行",
-                CloseButtonText = "取消",
+                PrimaryButtonText = Strings.T("sync_confirm_ok", lang),
+                CloseButtonText = Strings.T("dlg_cancel", lang),
                 XamlRoot = RootGrid.XamlRoot
             };
             if (await confirmDlg.ShowAsync() != ContentDialogResult.Primary)
@@ -284,7 +311,7 @@ public sealed partial class SyncWindow : Window
 
         if (!await App.SyncLock.WaitAsync(0))
         {
-            SyncStatusText.Text = "⏳ 后台已有同步任务正在执行，请稍候再试。";
+            SyncStatusText.Text = Strings.T("sync_busy", _settings.Language);
             return;
         }
 
@@ -294,7 +321,7 @@ public sealed partial class SyncWindow : Window
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
 
-        SetBusy(true, "正在初始化端到端加密同步...");
+        SetBusy(true, Strings.T("sync_init", _settings.Language));
         try
         {
             var svc = new EncryptedSyncService();
@@ -342,17 +369,21 @@ public sealed partial class SyncWindow : Window
             await _onSyncCompleted();
 
             if (!_isClosed)
-                SyncStatusText.Text = $"✅ 同步完成（{report.CompletedAtUtc.LocalDateTime:HH:mm:ss}，耗时 {report.ElapsedSeconds:0.0}s）：{cfg.LastSyncSummary}";
+                SyncStatusText.Text = string.Format(
+                    Strings.T("sync_done_fmt", _settings.Language),
+                    report.CompletedAtUtc.LocalDateTime.ToString("HH:mm:ss"),
+                    report.ElapsedSeconds.ToString("0.0"),
+                    cfg.LastSyncSummary);
         }
         catch (OperationCanceledException)
         {
             if (!_isClosed)
-                SyncStatusText.Text = "⚠️ 已取消同步（已上传的文件不会丢失，下次同步将自动增量续传）。";
+                SyncStatusText.Text = Strings.T("sync_canceled", _settings.Language);
         }
         catch (Exception ex)
         {
             if (!_isClosed)
-                SyncStatusText.Text = $"❌ 同步失败：{FormatExceptionMessage(ex)}";
+                SyncStatusText.Text = string.Format(Strings.T("sync_fail", _settings.Language), FormatExceptionMessage(ex));
         }
         finally
         {

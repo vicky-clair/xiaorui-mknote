@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Media;
 using MKNote.App.Services;
 using MKNote.App.Views;
 using MKNote.Core.Interfaces;
+using MKNote.Core.Localization;
 using MKNote.Migration;
 using MKNote.Security;
 using MKNote.Storage;
@@ -128,7 +129,7 @@ public partial class App : Application
         var tcs = new TaskCompletionSource();
         var win = new Window
         {
-            Title = "启动失败 — MKNote Next",
+            Title = Strings.T("app_startup_fail_win_title"),
             SystemBackdrop = new MicaBackdrop()
         };
         win.AppWindow.Resize(new SizeInt32(500, 290));
@@ -136,19 +137,19 @@ public partial class App : Application
 
         var title = new TextBlock
         {
-            Text = "⚠️ 本地加密知识库初始化失败",
+            Text = $"⚠️ {Strings.T("app_startup_fail_header")}",
             FontSize = 18,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
         };
         var msg = new TextBlock
         {
-            Text = $"{ex.Message}\n\n为保护您的历史数据，应用已停止加载，绝不会自动重置或删除现有文件。请排查密钥或从备份恢复后重新启动。",
+            Text = $"{ex.Message}\n\n{Strings.T("app_startup_fail_guard")}",
             TextWrapping = TextWrapping.Wrap,
             Opacity = 0.88
         };
         var closeBtn = new Button
         {
-            Content = "关闭并退出",
+            Content = Strings.T("app_startup_fail_close"),
             HorizontalAlignment = HorizontalAlignment.Right
         };
         closeBtn.Click += (_, _) => win.Close();
@@ -171,33 +172,33 @@ public partial class App : Application
         var tcs = new TaskCompletionSource<bool>();
         var unlockWin = new Window
         {
-            Title = "解锁便携加密库 (MKP2) — MKNote Next",
+            Title = Strings.T("app_portable_unlock_win_title"),
             SystemBackdrop = new MicaBackdrop()
         };
         unlockWin.AppWindow.Resize(new SizeInt32(440, 290));
         if (AppIconPath is not null) unlockWin.AppWindow.SetIcon(AppIconPath);
 
-        var titleTxt = new TextBlock { Text = "🔐 解锁便携加密知识库", FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        var titleTxt = new TextBlock { Text = Strings.T("app_portable_unlock_header"), FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         var descTxt = new TextBlock
         {
-            Text = "当前便携库已启用 MKP2 强口令保护（PBKDF2-SHA512 + AES-256-GCM），请输入主口令解锁。",
+            Text = Strings.T("app_portable_unlock_desc"),
             FontSize = 12.5,
             Opacity = 0.72,
             TextWrapping = TextWrapping.Wrap
         };
-        var pwdBox = new PasswordBox { PlaceholderText = "请输入便携库主口令..." };
+        var pwdBox = new PasswordBox { PlaceholderText = Strings.T("app_portable_unlock_pwd_ph") };
         var errTxt = new TextBlock { Foreground = new SolidColorBrush(Microsoft.UI.Colors.IndianRed), FontSize = 12, TextWrapping = TextWrapping.Wrap };
-        var unlockBtn = new Button { Content = "解锁并打开", Style = (Style)Application.Current.Resources["AccentButtonStyle"], HorizontalAlignment = HorizontalAlignment.Right };
+        var unlockBtn = new Button { Content = Strings.T("app_portable_unlock_btn"), Style = (Style)Application.Current.Resources["AccentButtonStyle"], HorizontalAlignment = HorizontalAlignment.Right };
 
         async Task TryUnlockAsync()
         {
             if (string.IsNullOrEmpty(pwdBox.Password))
             {
-                errTxt.Text = "请输入便携库主口令。";
+                errTxt.Text = Strings.T("app_portable_unlock_empty");
                 return;
             }
             unlockBtn.IsEnabled = false;
-            errTxt.Text = "正在派生密钥并解锁...";
+            errTxt.Text = Strings.T("app_portable_unlock_busy");
             try
             {
                 var pass = pwdBox.Password;
@@ -254,15 +255,74 @@ public partial class App : Application
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MKNoteNext", "Logs");
     }
 
-    private static void LogCrash(string source, Exception ex)
+    private const long MaxLogFileBytes = 2 * 1024 * 1024;
+    private const int LogRetentionDays = 7;
+    private static readonly object LogWriteLock = new();
+
+    /// <summary>
+    /// 脱敏日志文本：掩码当前用户目录路径与 URL 中的凭据段（user:pass@），防止本地日志泄漏敏感路径或口令（CQR-29）。
+    /// </summary>
+    public static string SanitizeLogMessage(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return string.Empty;
+        var text = raw;
+        try
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile))
+            {
+                text = text.Replace(userProfile, "%USERPROFILE%", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch { }
+
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"(https?://)([^/\s:@]+):([^/\s@]+)@",
+            "$1***:***@",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return text;
+    }
+
+    /// <summary>
+    /// 写入受大小上限（2 MB）与 7 天保留期轮转约束的脱敏日志文件（CQR-29）。
+    /// </summary>
+    public static void WriteRotatedLog(string fileName, string content)
     {
         try
         {
-            var dir = ResolveLogDirectory();
-            Directory.CreateDirectory(dir);
-            var logPath = Path.Combine(dir, $"crash_{DateTime.Now:yyyyMMdd}.log");
-            File.AppendAllText(logPath, $"[{DateTime.Now:O}] {source}: {ex}\r\n\r\n");
+            lock (LogWriteLock)
+            {
+                var dir = ResolveLogDirectory();
+                Directory.CreateDirectory(dir);
+                var logPath = Path.Combine(dir, fileName);
+
+                if (File.Exists(logPath) && new FileInfo(logPath).Length >= MaxLogFileBytes)
+                {
+                    var rotated = logPath + ".1";
+                    File.Move(logPath, rotated, overwrite: true);
+                }
+
+                File.AppendAllText(logPath, SanitizeLogMessage(content));
+
+                // 清理超过 7 天的历史日志文件
+                var cutoff = DateTime.UtcNow.AddDays(-LogRetentionDays);
+                foreach (var f in Directory.GetFiles(dir, "*.log*"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(f) < cutoff)
+                            File.Delete(f);
+                    }
+                    catch { }
+                }
+            }
         }
         catch { }
+    }
+
+    private static void LogCrash(string source, Exception ex)
+    {
+        WriteRotatedLog($"crash_{DateTime.Now:yyyyMMdd}.log", $"[{DateTime.Now:O}] {source}: {ex}\r\n\r\n");
     }
 }
