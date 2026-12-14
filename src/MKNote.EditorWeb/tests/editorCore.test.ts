@@ -236,12 +236,15 @@ describe('MKNote.EditorWeb Markdown 扩展语法、离线 Emoji 与字数统计'
     assert.strictEqual(rows[2].top, 162);
   });
 
-  it('htmlSanitizer 严格过滤 dialog/marquee/textarea 等非白名单危险标签 (NVR-ENH-05)', () => {
-    const dirty = '<p>安全文本</p><dialog open>弹窗劫持</dialog><textarea>注入</textarea><marquee>滚动</marquee>';
+  it('htmlSanitizer 严格过滤 dialog/marquee/textarea 等非白名单危险标签，同时保留 text-indent 与前导冒号行号解析', () => {
+    const dirty = '<p style="text-indent: 2em">安全文本</p><dialog open>弹窗劫持</dialog><textarea>注入</textarea><marquee>滚动</marquee>';
     const clean = sanitizeHtmlString(dirty);
     assert.match(clean, /安全文本/);
+    assert.match(clean, /text-indent:\s*2em/);
     assert.doesNotMatch(clean, /<dialog/i);
     assert.doesNotMatch(clean, /<textarea/i);
     assert.doesNotMatch(clean, /<marquee/i);
+    assert.strictEqual(resolveVimTargetVisualLine(':15', 3, 40), 15);
+    assert.strictEqual(resolveVimTargetVisualLine('::8', 3, 40), 8);
   });
 });

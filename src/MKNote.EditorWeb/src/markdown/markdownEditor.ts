@@ -628,7 +628,50 @@ export class MarkdownEditorController {
     if (this.vimExtensionsRegistered) return;
     this.vimExtensionsRegistered = true;
 
-    // 1. 补全 Vim Cheat Sheet 缺失的高频动作与移动命令：g_, gp/gP, ZZ/ZQ, gt/gT, 折叠 za/zo/zc/zr/zm
+    // 1. 补全 Vim Cheat Sheet 缺失的高频动作与移动命令：G/gg 视觉行精准跳转、g_, gp/gP, ZZ/ZQ, gt/gT, 折叠 za/zo/zc/zr/zm
+    // 覆写 G / gg 使 NG / Ngg 严格按左侧固定视觉行号 1, 2, 3... 跳转，与 :N 保持完全一致
+    Vim.defineMotion('mkGotoVisualLine', (cm, _head, motionArgs) => {
+      if (!this.view) {
+        const fallbackLine = motionArgs.repeatIsExplicit
+          ? Math.max(0, Math.min(cm.lastLine(), (motionArgs.repeat || 1) - 1))
+          : (motionArgs.forward ? cm.lastLine() : 0);
+        return new CodeMirror.Pos(fallbackLine, 0);
+      }
+      const snap = collectMdVisualLines(this.view);
+      if (snap.all.length === 0) return new CodeMirror.Pos(0, 0);
+      const targetNo = motionArgs.repeatIsExplicit
+        ? Math.max(1, Math.min(snap.all.length, motionArgs.repeat || 1))
+        : (motionArgs.forward ? snap.all.length : 1);
+      const target = snap.all[targetNo - 1];
+      const safePos = Math.max(0, Math.min(target.from, this.view.state.doc.length));
+      this.vimCallbacks.onStatusFeedback(`已跳转至第 ${target.visualNo} / ${snap.all.length} 行`);
+      if (!target.hasDomRect) {
+        // 视口外目标：先由本次 motion 滚入视口，下一测量帧自动精调到目标视觉行首字符
+        const viewRef = this.view;
+        viewRef.requestMeasure({
+          read: (v) => {
+            const refreshed = collectMdVisualLines(v);
+            if (refreshed.all.length === 0) return null;
+            const idx = Math.max(0, Math.min(targetNo - 1, refreshed.all.length - 1));
+            return Math.max(0, Math.min(refreshed.all[idx].from, v.state.doc.length));
+          },
+          write: (refinedPos, v) => {
+            if (refinedPos !== null && v.state.selection.main.head !== refinedPos) {
+              v.dispatch({
+                selection: { anchor: refinedPos },
+                effects: EditorView.scrollIntoView(refinedPos, { y: 'center' })
+              });
+            }
+          }
+        });
+      }
+      return cm.posFromIndex(safePos);
+    });
+    Vim.mapCommand('G', 'motion', 'mkGotoVisualLine', { forward: true, explicitRepeat: true, linewise: true, toJumplist: true }, { context: 'normal' });
+    Vim.mapCommand('G', 'motion', 'mkGotoVisualLine', { forward: true, explicitRepeat: true, linewise: true, toJumplist: true }, { context: 'visual' });
+    Vim.mapCommand('gg', 'motion', 'mkGotoVisualLine', { forward: false, explicitRepeat: true, linewise: true, toJumplist: true }, { context: 'normal' });
+    Vim.mapCommand('gg', 'motion', 'mkGotoVisualLine', { forward: false, explicitRepeat: true, linewise: true, toJumplist: true }, { context: 'visual' });
+
     Vim.defineMotion('mkLastNonBlank', (cm, head) => {
       const lineText = cm.getLine(head.line) || '';
       const trimmed = lineText.replace(/\s+$/, '');
@@ -742,8 +785,9 @@ export class MarkdownEditorController {
 
     // 4. 完备 Ex 命令（行号视觉跳转、保存、退出、标签页、分屏、帮助、清除高亮、跳转历史）
     try {
-      Vim.defineEx('move', 'm', (_cm, params) => {
+      Vim.defineEx('move', 'm', (cm, params) => {
         if (!this.view) return;
+        const curPos = cm?.getCursor?.();
         const snap = collectMdVisualLines(this.view);
         const targetVisual = resolveVimTargetVisualLine(
           params.input || '',
@@ -752,6 +796,12 @@ export class MarkdownEditorController {
           params.line
         );
         const res = jumpToMdVisualLine(this.view, targetVisual);
+        try {
+          const jl = (cm?.state?.vim as any)?.jumpList;
+          if (curPos && jl?.add) {
+            jl.add(cm, curPos, cm.getCursor());
+          }
+        } catch { }
         this.vimCallbacks.onStatusFeedback(`已跳转至第 ${res.lineNo} / ${res.total} 行`);
       });
     } catch { }

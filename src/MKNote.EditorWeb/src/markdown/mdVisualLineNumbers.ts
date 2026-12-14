@@ -28,6 +28,73 @@ export function measureDomVisualRows(el: HTMLElement): VisualRowBox[] {
   return measureSharedVisualRows(el, true);
 }
 
+interface MeasuredCacheEntry {
+  width: number;
+  fontSize: string;
+  avgRowH: number;
+  rowsByLine: Map<number, { text: string; count: number }>;
+}
+
+/** 按 EditorView 缓存已实测的文档行视觉折行数与校准行高，避免滚动出视口后行号因估算偏差漂移。 */
+const measuredRowCache = new WeakMap<EditorView, MeasuredCacheEntry>();
+
+function getOrResetRowCache(view: EditorView): MeasuredCacheEntry {
+  const width = Math.round(view.contentDOM.clientWidth || 0);
+  const fontSize = getComputedStyle(view.contentDOM).fontSize || '';
+  const prev = measuredRowCache.get(view);
+  if (prev && Math.abs(prev.width - width) <= 2 && prev.fontSize === fontSize) {
+    return prev;
+  }
+  const fresh: MeasuredCacheEntry = {
+    width,
+    fontSize,
+    avgRowH: Math.max(18, view.defaultLineHeight || 24),
+    rowsByLine: new Map()
+  };
+  measuredRowCache.set(view, fresh);
+  return fresh;
+}
+
+/**
+ * 定位 CodeMirror 视觉行首字符偏移（支持视口外回退 coordsAtPos 二分查找，避免 posAtCoords 返回 null 导致跳到段首）。
+ */
+function findCmVisualRowStartPos(
+  view: EditorView,
+  row: VisualRowBox,
+  minPos: number,
+  maxPos: number
+): number {
+  if (minPos >= maxPos) return minPos;
+  const targetTop = row.top - 2;
+  const targetBottom = row.bottom + 2;
+
+  if (row.bottom >= 0 && row.top <= window.innerHeight) {
+    const hit = view.posAtCoords({ x: row.left + 2, y: (row.top + row.bottom) / 2 });
+    if (hit !== null) {
+      const candidate = Math.max(minPos, Math.min(hit, maxPos));
+      const c = view.coordsAtPos(candidate);
+      if (c) {
+        const mid = (c.top + c.bottom) / 2;
+        if (mid >= targetTop && mid <= targetBottom) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  let lo = minPos;
+  let hi = maxPos;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const c = view.coordsAtPos(mid);
+    if (!c) break;
+    const midY = (c.top + c.bottom) / 2;
+    if (midY < targetTop) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.max(minPos, Math.min(lo, maxPos));
+}
+
 function findCmLineElement(view: EditorView, pos: number): HTMLElement | null {
   try {
     const domPos = view.domAtPos(pos);
@@ -47,26 +114,54 @@ function findCmLineElement(view: EditorView, pos: number): HTMLElement | null {
  */
 export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
   const doc = view.state.doc;
-  const defaultLH = Math.max(18, view.defaultLineHeight || 24);
+  const cache = getOrResetRowCache(view);
   const all: MdVisualLineInfo[] = [];
   const byDocLine = new Map<number, MdVisualLineInfo[]>();
   const { from: vpFrom, to: vpTo } = view.viewport;
   let visualNo = 1;
+  let measuredHCount = 0;
+  let measuredHSum = 0;
+
+  // 第一轮：先扫描视口内普通行以校准实际视觉行高（避免 defaultLineHeight 与真实 1.75 倍行高不符）
+  const vpMeasuredRows = new Map<number, { cmLineEl: HTMLElement; rows: VisualRowBox[] }>();
+  for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
+    const docLine = doc.line(lineNo);
+    const inViewport = docLine.to >= vpFrom && docLine.from <= vpTo;
+    if (!inViewport) continue;
+    const cmLineEl = findCmLineElement(view, docLine.from);
+    if (!cmLineEl) continue;
+    const rows = docLine.length > 0 ? measureDomVisualRows(cmLineEl) : [];
+    vpMeasuredRows.set(lineNo, { cmLineEl, rows });
+    const rowCount = Math.max(1, rows.length);
+    cache.rowsByLine.set(lineNo, { text: docLine.text, count: rowCount });
+    if (rows.length > 0 && !/^#{1,6}\s/.test(docLine.text) && !/^!\[[^\]]*\]\([^)]+\)\s*$/.test(docLine.text.trim())) {
+      for (const r of rows) {
+        const rh = r.bottom - r.top;
+        if (rh >= 16 && rh <= 64) {
+          measuredHSum += rh;
+          measuredHCount++;
+        }
+      }
+    }
+  }
+  if (measuredHCount > 0) {
+    cache.avgRowH = Math.max(18, measuredHSum / measuredHCount);
+  }
+  const calibratedLH = cache.avgRowH;
 
   for (let lineNo = 1; lineNo <= doc.lines; lineNo++) {
     const docLine = doc.line(lineNo);
     const block = view.lineBlockAt(docLine.from);
     const list: MdVisualLineInfo[] = [];
 
-    const inViewport = docLine.to >= vpFrom && docLine.from <= vpTo;
-    const cmLineEl = inViewport ? findCmLineElement(view, docLine.from) : null;
+    const vpEntry = vpMeasuredRows.get(lineNo);
 
-    if (cmLineEl) {
-      const rows = docLine.length > 0 ? measureDomVisualRows(cmLineEl) : [];
+    if (vpEntry) {
+      const { cmLineEl, rows } = vpEntry;
       if (rows.length <= 1) {
         const elRect = cmLineEl.getBoundingClientRect();
         const top = rows[0]?.top ?? elRect.top;
-        const bottom = rows[0]?.bottom ?? Math.max(elRect.top + defaultLH, elRect.bottom);
+        const bottom = rows[0]?.bottom ?? Math.max(elRect.top + calibratedLH, elRect.bottom);
         const info: MdVisualLineInfo = {
           visualNo: visualNo++,
           docLineNo: lineNo,
@@ -83,9 +178,7 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
       } else {
         const starts: number[] = [docLine.from];
         for (let r = 1; r < rows.length; r++) {
-          const hit = view.posAtCoords({ x: rows[r].left + 2, y: (rows[r].top + rows[r].bottom) / 2 });
-          const pos = hit !== null ? Math.max(starts[r - 1], Math.min(hit, docLine.to)) : starts[r - 1];
-          starts.push(pos);
+          starts.push(findCmVisualRowStartPos(view, rows[r], starts[r - 1], docLine.to));
         }
         for (let r = 0; r < rows.length; r++) {
           const from = starts[r];
@@ -99,15 +192,24 @@ export function collectMdVisualLines(view: EditorView): VisualLineSnapshot {
             rectTop: rows[r].top,
             rectBottom: rows[r].bottom,
             hasDomRect: true,
-            fallbackTop: block.top + r * defaultLH
+            fallbackTop: block.top + r * calibratedLH
           };
           list.push(info);
           all.push(info);
         }
       }
     } else {
-      const count = docLine.length === 0 ? 1 : Math.max(1, Math.round(block.height / defaultLH));
-      const eachH = Math.max(defaultLH, block.height / count);
+      // 视口外行：优先复用同宽同文已实测的精确视觉行数；独立图片行计 1 行；其余按校准行高估算
+      const cached = cache.rowsByLine.get(lineNo);
+      let count: number;
+      if (cached && cached.text === docLine.text) {
+        count = cached.count;
+      } else if (docLine.length === 0 || /^!\[[^\]]*\]\([^)]+\)\s*$/.test(docLine.text.trim())) {
+        count = 1;
+      } else {
+        count = Math.max(1, Math.round(block.height / calibratedLH));
+      }
+      const eachH = Math.max(calibratedLH, block.height / count);
       for (let i = 0; i < count; i++) {
         const info: MdVisualLineInfo = {
           visualNo: visualNo++,
@@ -278,5 +380,27 @@ export function jumpToMdVisualLine(view: EditorView, targetVisualNo: number): { 
     effects: EditorView.scrollIntoView(safePos, { y: 'center' })
   });
   view.focus();
+
+  // 若目标视觉行原本位于视口外（未挂 DOM），滚动后在下一测量帧按真实 DOM 折行二次精确定位
+  if (!target.hasDomRect) {
+    view.requestMeasure({
+      read: (v) => {
+        const refreshed = collectMdVisualLines(v);
+        if (refreshed.all.length === 0) return null;
+        const idx = Math.max(0, Math.min(targetVisualNo - 1, refreshed.all.length - 1));
+        return Math.max(0, Math.min(refreshed.all[idx].from, v.state.doc.length));
+      },
+      write: (refinedPos, v) => {
+        if (refinedPos === null) return;
+        if (v.state.selection.main.head !== refinedPos) {
+          v.dispatch({
+            selection: { anchor: refinedPos },
+            effects: EditorView.scrollIntoView(refinedPos, { y: 'center' })
+          });
+        }
+      }
+    });
+  }
+
   return { lineNo: target.visualNo, total: snap.all.length };
 }

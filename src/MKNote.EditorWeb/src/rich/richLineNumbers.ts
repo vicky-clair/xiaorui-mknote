@@ -39,7 +39,9 @@ function measureElementVisualRows(el: HTMLElement): VisualRowBox[] {
 }
 
 /**
- * 借助 coordsAtPos / posAtCoords 精确定位某视觉行在 ProseMirror 块内的首个字符偏移。
+ * 借助 coordsAtPos 二分查找（兼容视口外任意滚动位置）精确定位某视觉行在 ProseMirror 块内的首个字符偏移。
+ * 注意：ProseMirror 的 posAtCoords 依赖 caretPositionFromPoint，对视口外的折行必然返回 null；
+ * 改为 coordsAtPos 二分后，无论目标折行位于第 1 页还是第 100 页，`:N` / `NG` 均能精确落在该视觉行首字符。
  */
 function findVisualRowStartPos(
   editor: Editor,
@@ -48,8 +50,48 @@ function findVisualRowStartPos(
   maxPos: number
 ): number {
   const view = editor.view;
-  const hit = view.posAtCoords({ left: row.left + 2, top: (row.top + row.bottom) / 2 });
-  let pos = hit ? Math.max(minPos, Math.min(hit.pos, maxPos)) : minPos;
+  if (minPos >= maxPos) return minPos;
+
+  const targetTop = row.top - 2;
+  const targetBottom = row.bottom + 2;
+
+  // 若目标视觉行当前位于可视视口内，先尝试 O(1) posAtCoords 命中并校验其确实落在该行纵坐标范围内
+  let pos: number | null = null;
+  if (row.bottom >= 0 && row.top <= window.innerHeight) {
+    const hit = view.posAtCoords({ left: row.left + 2, top: (row.top + row.bottom) / 2 });
+    if (hit) {
+      const candidate = Math.max(minPos, Math.min(hit.pos, maxPos));
+      try {
+        const c = view.coordsAtPos(candidate);
+        const mid = (c.top + c.bottom) / 2;
+        if (mid >= targetTop && mid <= targetBottom) {
+          pos = candidate;
+        }
+      } catch { }
+    }
+  }
+
+  // 视口外折行或 posAtCoords 未命中：通过 coordsAtPos 单调二分查找首个纵坐标进入 [targetTop, ...] 的字符位置
+  if (pos === null) {
+    let lo = minPos;
+    let hi = maxPos;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      let midY = -Infinity;
+      try {
+        const c = view.coordsAtPos(mid);
+        midY = (c.top + c.bottom) / 2;
+      } catch {
+        break;
+      }
+      if (midY < targetTop) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    pos = lo;
+  }
 
   // 向左微调，确保 pos 是该视觉行的真正首字符
   let guard = 0;
@@ -58,7 +100,7 @@ function findVisualRowStartPos(
     try {
       const prevCoords = view.coordsAtPos(pos - 1);
       const prevMid = (prevCoords.top + prevCoords.bottom) / 2;
-      if (prevMid >= row.top - 2 && prevMid <= row.bottom + 2) {
+      if (prevMid >= targetTop && prevMid <= targetBottom) {
         pos--;
       } else {
         break;
@@ -68,14 +110,14 @@ function findVisualRowStartPos(
     }
   }
 
-  // 若 pos 落到了上一行末尾，则向右推 1 步进入当前视觉行
+  // 若 pos 落到了上一行末尾，则向右推进入当前视觉行
   guard = 0;
   while (pos < maxPos && guard < 6) {
     guard++;
     try {
       const curCoords = view.coordsAtPos(pos);
       const curMid = (curCoords.top + curCoords.bottom) / 2;
-      if (curMid < row.top - 2) {
+      if (curMid < targetTop) {
         pos++;
       } else {
         break;

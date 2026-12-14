@@ -13,10 +13,11 @@ const BLOCKED_TAGS = new Set([
 /** 渲染层严格允许的安全 HTML 排版标签白名单（DRF-G5 / ADR-007）。 */
 const SAFE_HTML_TAGS = new Set([
   'p', 'br', 'hr', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-  'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark', 'sub', 'sup', 'small',
+  'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark', 'sub', 'sup', 'small', 'big', 'strike', 'tt',
   'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
-  'a', 'img', 'figure', 'figcaption', 'label', 'section', 'header',
+  'a', 'img', 'figure', 'figcaption', 'label', 'section', 'header', 'footer', 'article', 'main', 'aside', 'nav',
+  'font', 'center', 'wbr', 'bdi', 'bdo', 'ruby', 'rt', 'rp',
   'kbd', 'abbr', 'cite', 'q', 'time', 'details', 'summary'
 ]);
 
@@ -28,7 +29,8 @@ const URL_ATTRIBUTES = new Set([
 /** 允许保留的行内 CSS 排版属性白名单（杜绝 position:fixed 覆盖/钓鱼与未知样式注入）。 */
 const SAFE_CSS_PROPERTIES = new Set([
   'color', 'background-color', 'font-size', 'font-family', 'font-weight', 'font-style',
-  'text-align', 'text-decoration', 'line-height', 'letter-spacing',
+  'text-align', 'text-decoration', 'text-indent', 'text-transform', 'line-height', 'letter-spacing',
+  'word-break', 'overflow-wrap', 'word-wrap',
   'margin', 'margin-top', 'margin-bottom', 'margin-left', 'margin-right',
   'padding', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right',
   'width', 'height', 'max-width', 'max-height', 'min-width',
@@ -206,9 +208,9 @@ export function sanitizeHtmlForRender(rawHtml: string): string {
       const isAllowedCheckbox = tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
       const isAllowedCodeCopyBtn = tag === 'button' && el.classList.contains('md-code-copy');
       if (!SAFE_HTML_TAGS.has(tag) && !isAllowedCheckbox && !isAllowedCodeCopyBtn) {
-        // 剥离非白名单元素标签但保留其安全纯文本子节点（防丢失普通内容）
-        const textNode = doc.createTextNode(el.textContent || '');
-        el.replaceWith(textNode);
+        // 先递归净化其内部子树，再仅剥离外层未知容器标签（保留内部 <p>/<br>/<img> 等合法排版结构，绝不拍平成单行纯文本）
+        walk(el);
+        el.replaceWith(...Array.from(el.childNodes));
         continue;
       }
 

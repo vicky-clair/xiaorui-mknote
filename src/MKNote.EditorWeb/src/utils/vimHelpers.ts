@@ -74,7 +74,7 @@ export function resolveVimTargetVisualLine(
   fallbackZeroBasedLine?: number
 ): number {
   const total = Math.max(1, totalVisualLines);
-  const raw = String(rawInput ?? '').trim();
+  const raw = String(rawInput ?? '').trim().replace(/^:+/, '').trim();
   let target = (fallbackZeroBasedLine ?? 0) + 1;
   if (raw === '$') {
     target = total;
