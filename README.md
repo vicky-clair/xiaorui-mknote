@@ -12,9 +12,10 @@
 ## 一、核心功能特性
 
 ### 1. 全链路本地加密与防崩溃保护
-- **整库 + 逐对象双重加密**：底层采用 **SQLCipher（AES-256）** 全库加密，同时每篇笔记正文、屏幕截图、手动插入图片、附件与全局背景图均以 **AES-256-GCM** 独立密文 BLOB 存入 `vault.db`，磁盘不生成任何明文 `.md` / `.html` / `.png` 缓存文件。
-- **密钥与访问安全**：本地 256 位主密钥 `vault.key` 默认由 Windows **DPAPI**（当前用户绑定，`MKVK`）加密保护；便携模式（程序同级创建 `Data/` 目录）同时支持免口令直开信封（`MKVP`）与**可选强口令派生信封（`MKP2` · PBKDF2-SHA512 310,000 次 + AES-256-GCM）**，可在「偏好设置」中原位无损升级或修改便携库主口令，U 盘丢失也无法离线解密。另支持**本地应用锁**（PBKDF2-SHA512 + Windows Hello 生物识别/PIN + 空闲自动锁定）以及**单篇笔记独立密码加密**。
-- **防崩溃恢复日志（Crash-Safe Journal）**：编辑过程中自动防抖保存并实时写入加密预写恢复日志（`recovery/*.mkr`）。即使遭遇系统断电或异常闪退，下次启动时会自动检测并无损恢复崩溃前最后输入的内容。
+- **整库 + 逐对象双重加密**：底层采用 **SQLCipher（AES-256）** 全库加密，同时每篇笔记正文、屏幕截图、手动插入图片、附件与全局背景图均以 **AES-256-GCM（`MKB1`）** 独立密文 BLOB 存入 `vault.db`，磁盘不生成任何明文 `.md` / `.html` / `.png` 缓存文件。
+- **密钥与访问安全**：本地 256 位主密钥 `vault.key` 默认由 Windows **DPAPI**（当前用户绑定，`MKVK`）加密保护；便携模式（程序同级创建 `Data/` 目录或 `portable.flag`）同时支持免口令直开信封（`MKVP`）与**可选强口令派生信封（`MKP2` · PBKDF2-SHA512 310,000 次 + `MKB1` AES-256-GCM，掉电安全 `WriteThrough` 原子写入）**，可在「偏好设置」中原位无损升级或修改便携库主口令。另支持**本地应用锁**（PBKDF2-SHA512 310,000 次 + Windows Hello 生物识别/PIN + 空闲自动锁定 + 锁屏自动清空编辑器 DOM 与内存明文检索缓存）以及**单篇笔记独立密码加密（`MKN2`）**。
+- **防崩溃恢复日志（Crash-Safe Journal）**：编辑过程中自动防抖保存并实时写入加密预写恢复日志（`recovery/*.mkr`）。异常闪退后重启自动检测并仅在日志时间严格新于库内正文时无损恢复，绝不回滚已保存的新版本。
+- **离线沙箱与纵深防御**：WebView2 仅放行精确双虚拟域 `https://appassets.mknote.local` 与 `https://vault.mknote.local`，强制拦截全部外部网络请求返回 `403`（锁屏态连同 `vault.mknote.local` 附件一并拦截返 `403`），并采用 `args.GetDeferral()` 纯异步加载附件消除 UI 阻塞；前端内置离线 HTML 净化（严格排版 CSS 白名单）与严格 CSP，阻断外部导入笔记触发脚本执行；宿主侧对 `NewWindowRequested` 校验用户主动点击、`PermissionRequested` 仅静默放行 `https://appassets.mknote.local` 的剪贴板读取、`vault.mknote.local` 附件响应强制附带 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox`；粘贴图片校验 25 MB 体积上限与光栅图片 MIME 白名单。
 - **回收站隐私门禁**：移入回收站的文档默认锁定正文内容不予展示，仅允许「恢复」或「彻底删除」。
 - **严格单实例运行**：通过 Win32 命名互斥量（Mutex）与命名管道（NamedPipe）禁止双开多开；重复启动时自动唤醒已在前台或托盘中的现有窗口。
 
@@ -26,9 +27,11 @@
   - **智能粘贴与待办兼容**：从网页或外部文档复制粘贴时自动保留图片（加密入库）与待办复选框，普通文本按纯文本保留完整换行，避免杂乱样式污染。
 - **Markdown 编辑器（CodeMirror 6）**
   - **三态视图切换**：支持 **行内实时预览（Live Preview）**、**左右分屏（Split）** 与 **沉浸阅读模式（Reading，`Ctrl+E`）**，阅读模式支持长文档顺畅滚动。
-  - **工具栏字体与语法扩展**：工具栏内置**系统字体与字号（12px–32px）快捷切换**、H1–H3 标题、加粗/斜体/删除线/高亮、行内代码与代码块、待办复选框、双链 `[[笔记名#标题|别名]]` 自动补全与改名联动、表格、YAML Frontmatter 属性、Callout 提示卡、**KaTeX 数学公式**与 **Mermaid 流程图/时序图/架构图**。
+  - **完整基础与扩展语法**：工具栏内置**系统字体与字号（12px–32px）快捷切换**、H1–H6 标题、加粗/斜体/删除线/高亮、行内代码与带语言标签一键复制的围栏代码块、待办复选框、双链 `[[笔记名#标题|别名]]` 自动补全与改名联动、表格、YAML Frontmatter 属性、Callout 提示卡、**脚注（`[^1]` 双向锚点跳转）**、**自定义标题 ID（`{#custom-id}` 及大纲自动剥离）**、**定义列表（`<dl>`）**、**150+ 离线 Emoji 短代码（`:smile:` 自动补全）**、**KaTeX 数学公式**与 **Mermaid 流程图/时序图/架构图**，并内置 31 项 Markdown 语法速查指南。
   - **知识图谱（Graph View）**：基于 Canvas 的力导向双链关系图，支持节点筛选、拖拽缩放与双击跳转，并支持点击 **「← 返回文档」**、按 **`Esc`** 或再次点击 **「知识图谱」** 一键切回当前文档。
-  - **深度 Vim 模式**：支持 Normal / Insert / Visual / Ex（`:w`、`:noh`、`:%s/旧/新/g`、`/搜索`）完整命令，底部状态栏实时显示当前 Vim 模式与按键缓冲区；支持图片左右光标辅助定位与删除。
+- **固定视觉行号与双内核深度 Vim 模式**
+  - **全局固定视觉行号**：富文本与 Markdown（编辑态与阅读态均支持）按页面实际视觉折行输出静态递增 `1, 2, 3...` 行号，点击任意行永不发生相对行号跳变，导出 PDF / 打印时自动隐藏。
+  - **双内核 Vim 引擎**：Markdown（`@replit/codemirror-vim`）与富文本（自研 5 模式状态机）均支持模态切换、数字次数、文本对象、系统剪贴板 `+` 安全挂载、标记、宏、查找替换（`:%s/旧/新/g`）、英文 `:` 与中文全角 `：` 命令模式、`:行号` 精准视觉行直达、`:bn`/`:bp`/`:bd`/`:tabnew` 多标签联动与 `:h 关键词` 预过滤 Vim 快捷键指南。
 
 ### 3. 多标签页并行编辑、灵活三栏界面、深浅特色背景与系统集成
 - **多标签页编辑栏（Multi-Tab Bar）**：编辑区顶部内置轻量 Fluent 标签栏，支持并行打开多达 20 篇笔记快速切换；支持**鼠标中键关闭**、**右键关闭当前/其他/全部标签页**、**`Ctrl + W` 关闭当前标签**、**`Ctrl + Tab` / `Ctrl + Shift + Tab` 循环切换**，重命名或删除笔记时标签栏自动同步。
@@ -43,11 +46,11 @@
   - 支持 **简体中文 / English / 日本語** 一键热切换；系统字体枚举自动过滤图标/符号类字体并附加中/英/日安全回退链；
   - 提供**浅色 8 套 + 深色 8 套专属特色文档背景**（浅色：`纯净象牙白 / 护眼豆沙绿 / 温暖羊皮纸 / 清透天青蓝 / 柔雾淡雅粉 / 浅薰衣草紫 / 极简高级灰 / 静谧水鸭青`；深色：`午夜纯黑 / 暗夜墨松绿 / 烘焙咖啡棕 / 深海星空蓝 / 星云暗夜紫 / 酒红勃艮第 / 石墨高级灰 / 复古黑板青`），随应用深/浅色主题自动联动呈现；
   - 提供在浅/深色下均清晰可见的 **5 种纸张纹理**（纯色/横线/方格/点阵/纸感），并支持**全局加密背景图**（填充/适应/拉伸/平铺/居中与不透明度调节）。
-- **桌面原生能力**：支持独立置顶便签窗、Windows 开机自启（静默驻留托盘）、关闭按钮最小化至系统托盘（单击托盘图标显示/隐藏主窗）。
+- **桌面原生能力与定时自动备份**：支持独立置顶便签窗、全局热键（`Ctrl+Alt+M` 显隐、`Ctrl+Alt+N` 全局新建、`Ctrl+Alt+F` 全局搜索，锁屏态自动拦截）、Windows 开机自启（标准安装版静默驻留托盘；便携模式自动隐藏并禁止读写宿主机注册表）、关闭或最小化至系统托盘（`CloseToTray` / `MinimizeToTray` + 最小化自动锁屏联动），以及进程内 `PeriodicTimer` 定时自动加密备份与严格命名轮转（零 `%TEMP%` 残留）。
 
 ### 4. 端到端加密同步与 4 种备份策略（群晖 NAS / WebDAV）
-- **极速分层加密（`MKS2` v2）**：所有同步数据在离开本机前使用用户独立设置的 **E2EE 主同步口令**，单次同步仅执行 1 次 **PBKDF2-SHA512（210,000 次迭代）** 派生会话主密钥，再通过 **HKDF-SHA256 + 独立随机盐** 为每个文件派生专属 **AES-256-GCM** 密钥（远端仅存 `.mke` / `.mkb` 密文，同时向下兼容旧版 `MKSE` v1 密文）。
-- **增量同步与健壮传输**：借助加密索引清单（`meta/manifest.mke`）跳过未变更笔记，配合 **4 路并发传输**、连接池复用、多级目录逐级 `MKCOL`、`429/502/503/504` 自动指数退避重试、重定向保留认证头、后台线程池执行、实时百分比进度条与**随时取消**按钮，二次同步秒级完成且绝不卡界面。
+- **极速分层加密（`MKS2` v2）**：所有同步数据在离开本机前使用用户独立设置的 **E2EE 主同步口令**，单次同步仅执行 1 次 **PBKDF2-SHA512（210,000 次迭代）** 派生会话主密钥，再通过 **HKDF-SHA256 + 独立随机盐** 为每个文件派生专属 **AES-256-GCM** 密钥（远端仅存 `.mke` / `.mkb` 密文，兼容读取旧版 `MKSE` v1 密文；开启 E2EE 时强制硬拒绝远端 `MKSP` 明文降级与低迭代 KDF 篡改）。
+- **增量同步、三向基线与健壮传输**：借助本地 `sync_baselines` 三向基线表与远端加密索引清单（`meta/manifest.mke`）消除跨设备时钟偏差误覆写；WebDAV 启用强 ETag `If-Match` 与首次创建 `If-None-Match: *` 条件写并发保护（自动跳过弱 ETag `W/"..."`）、局域网私网自签证书 TOFU SHA-256 指纹固定、**4 路并发与按需流式媒体差集传输**、多级目录逐级 `MKCOL`、`429/502/503/504` 自动指数退避重试、同源安全重定向校验（严禁跨主机或 `HTTPS → HTTP` 降级透传 Basic 凭据）、后台线程池执行、实时百分比进度条与**随时取消**按钮，二次同步秒级完成且绝不卡界面。
 - **内置 4 种同步目标与三语配置向导**：
   1. **群晖 NAS — WebDAV Server**（推荐，支持 HTTPS 5006 与局域网自签名证书信任）
   2. **群晖 NAS — 局域网 SMB 共享 / 映射盘**（如 `\\192.168.1.100\homes\MKNoteSync` 或 `Z:\MKNoteSync`）
@@ -114,6 +117,7 @@
 | `Ctrl + J` / `Ctrl + P` | Vim 模式下快速切换下一篇 / 上一篇笔记 |
 | `Ctrl + W` | 关闭当前打开的笔记标签页 |
 | `Ctrl + Tab` / `Ctrl + Shift + Tab` | 在多个已打开的笔记标签页之间向前 / 向后切换 |
+| `Ctrl + Alt + M` / `N` / `F` | 系统全局热键：显隐主窗 / 全局新建笔记 / 全局搜索（锁屏态自动拦截） |
 | `Esc` | 退出 Vim 输入/可视模式、退出知识图谱、退出批量多选或取消截图 |
 
 ---
@@ -126,16 +130,17 @@
    - **正确迁移方式**：换机或重装前请务必通过 **端到端加密同步（群晖 NAS / WebDAV）** 或 **导出全部笔记（MD + HTML 文件夹）** 完整迁出数据；若需 U 盘随身携带，请在程序同级目录新建 `Data` 文件夹启用绿色便携模式。
 2. **妥善保管 E2EE 同步口令与单篇笔记密码**
    - 本软件为 100% 零知识本地加密架构，**无后台服务器、无找回密码渠道**。请使用密码管理器或离线安全方式妥善保存 E2EE 主口令与单篇加密密码；**单独加密的笔记始终仅存本机、不参与云端同步**（需先「解除单篇加密」后才会参与同步），导出单篇时需输入密码解锁验证。
-   - **便携模式安全边界**：若启用 `Data/` 绿色便携模式，因无 Windows DPAPI 账户绑定，`vault.key` 仅采用防直接明文扫描的便携信封封装（非口令级加密）；如 U 盘有丢失风险，请务必开启本地应用锁并对核心机密文档启用「单篇独立密码加密」。
-   - **WebDAV 自签名证书安全策略**：自签名 HTTPS 证书选项默认关闭，且即便勾选也**仅对局域网私网地址**（`192.168.x.x` / `10.x` / `172.16–31.x` / `.local`）生效，公网域名始终强制校验证书链，防范中间人攻击。
+   - **便携模式安全边界（`MKVP` vs `MKP2`）**：在 `Data/` 绿色便携模式下，默认的 `MKVP` 免口令信封旨在支持 U 盘跨机即插即用，**仅防磁盘明文扫描与直接读取，不能抵御同时持有程序二进制与 `vault.key` 的离线逆向提取**；若 U 盘有丢失风险或存放高敏感资料，请务必在「偏好设置」中原地无损升级为 **`MKP2` 便携强口令模式**（PBKDF2-SHA512 310,000 次，抗离线暴力破解），并按需配合本地应用锁与单篇二次加密。
+   - **WebDAV 传输与自签名证书安全策略**：自签名 HTTPS 证书选项默认关闭，且即便勾选也**仅对局域网私网/回环/链路本地主机**（`192.168.x.x` / `10.x` / `172.16–31.x` / `.local` / `.lan` / `.internal` 等）生效，公网域名始终强制校验证书链；重定向严格禁止跨主机与 `HTTPS → HTTP` 降级透传凭据。
 3. **关于同步策略切换的建议**
    - 如果你在旧版本中删掉过文件、但远端 WebDAV 仍残留旧密文，建议先用 **「📤 以本地为主」** 同步一次清理远端残留，之后再切回 **「🔄 双向同步」** 即可。
    - 切换为单向策略（以本地为主 / 以远端为主）时，点击同步会弹出二次确认框，请确认方向后再执行；若需挂后台定时自动同步，日常推荐使用「双向同步」或「以本地为主」。
 4. **自动保存与单篇大容量支持**
    - 输入停顿约 0.25 秒即自动写入加密预写日志并提交数据库；图片以内容去重 BLOB 分表存储，单篇文档可安全混排大量文本、表格、代码块、公式、流程图与高分辨率图片。
-5. **运行环境要求**
-   - 操作系统：**Windows 10（1809 / Build 17763 及以上）** 或 **Windows 11（64 位 x64）**（当前桌面外壳基于 WinUI 3，暂仅支持 Windows x64）。
-   - 运行时：系统需具备 **Microsoft Edge WebView2 Runtime**（Windows 11 已默认内置）。
+5. **运行环境要求与输入法兼容性**
+   - 操作系统：**Windows 10（2004 / Build 19041 及以上）** 或 **Windows 11（64 位 x64）**（当前桌面外壳基于 WinUI 3，暂仅支持 Windows x64）。
+   - 运行时：系统需具备 **Microsoft Edge WebView2 Runtime**（Windows 11 已默认内置；精简版 Windows 10 如缺失需先安装官方 Evergreen 运行时）。
+   - 安装与中文输入法：安装包已启用 `runasoriginaluser` 降权启动并内置 WinUI 3 ↔ WebView2 焦点协调机制；请避免以「管理员身份运行」本软件，以免 Windows UIPI 隔离导致标准权限第三方中文输入法异常。
 
 ---
 
@@ -143,38 +148,50 @@
 
 ### 1. 环境准备
 - **.NET 10 SDK**（含 Windows Desktop 工作负载）
-- **Node.js 20+** 与 npm
+- **Node.js 24+**（或 20+）与 npm
 - **Inno Setup 6**（仅制作 Windows `.exe` 安装包时需要）
 
-### 2. 项目目录结构
+### 2. 项目目录结构与权威工程文档
 ```text
 MKNoteNext.sln
+├── AGENTS.md                # 项目代理与开发工程协作总纲（20 节规范与红线）
+├── PROJECT-STATUS.md        # 项目治理状态、ADR 台账与里程碑进度看板
+├── THIRD-PARTY-NOTICES.txt  # 第三方开源组件许可声明（9 直接 NuGet + 298 npm，0 Copyleft）
 ├── src/
-│   ├── MKNote.Core/         # 领域模型、Markdown 分析器、中英日字数统计、三语词条、快捷键守卫
-│   ├── MKNote.Security/     # DPAPI/便携主密钥管理、PBKDF2 + AES-256-GCM 加解密引擎
-│   ├── MKNote.Storage/      # SQLCipher 整库仓储、删除墓碑表、全库符号检索、批量事务、防崩溃日志
-│   ├── MKNote.Sync/         # MKS2 E2EE 多策略增量同步引擎、WebDAV/SMB/本地传输层与三语指南
-│   ├── MKNote.Migration/    # .mknote/HTML/MD/SQLite 智能编码去重导入与单篇/分类/全库精准导出
-│   ├── MKNote.EditorWeb/    # Vite + TypeScript + TipTap 2 + CodeMirror 6 + KaTeX + Mermaid
-│   └── MKNote.App/          # WinUI 3 桌面主程序、可拖动分隔条、托盘、截图、单实例守护、系统字体
+│   ├── MKNote.Core/         # 领域模型、Markdown 分析器、中英日字数统计、三语词条、快捷键守卫（零外部依赖）
+│   ├── MKNote.Security/     # DPAPI/便携主密钥管理（MKVK/MKVP/MKP2 + .bak 掉电自愈）、PBKDF2-SHA512 + AES-256-GCM 加解密引擎
+│   ├── MKNote.Storage/      # SQLCipher 整库仓储、有界 LRU 检索缓存、三向基线与删除墓碑、自动备份、防崩溃日志
+│   ├── MKNote.Sync/         # MKS2 E2EE 三向多策略增量同步引擎、WebDAV(TOFU/ETag)/SMB/本地传输层与三语指南
+│   ├── MKNote.Migration/    # .mknote/.html/.md/.db 智能编码判重导入与单篇/分类/全库精准导出（.md/.html）
+│   ├── MKNote.EditorWeb/    # Vite + TypeScript + TipTap 2 + CodeMirror 6 + KaTeX + Mermaid + 14 项零依赖 node:test
+│   └── MKNote.App/          # WinUI 3 桌面主程序、可拖动分隔条、多标签、PDF 导出、托盘、全局热键、截图、焦点协调
 ├── tests/
-│   └── MKNote.Tests/        # 17 项自包含 xUnit 单元与集成测试（加密/存储/同步4策略/墓碑/LAN TLS/判重导入/精准导出）
+│   └── MKNote.Tests/        # 32 项自包含 xUnit 单元与集成测试（加密/MKP2/抗降级/有界检索/三向同步/WebDAV 412/判重导入/导出）
 ├── installer/
-│   └── MKNoteNext.iss       # Inno Setup 6 Windows x64 安装包脚本
+│   └── MKNoteNext.iss       # Inno Setup 6 Windows x64 安装包脚本（含 runasoriginaluser 与自动打包许可声明）
 └── docs/
-    └── MKNote_Next_Development_Spec.md  # 完整技术架构与开发规范文档
+    ├── SITEMAP.md           # 仓库拓扑与全模块契约总索引
+    ├── requirements/        # 需求基线、功能清单、决议日志与下一版本需求
+    ├── research/            # 技术选型、对比与风险台账
+    ├── architecture/        # 正式系统/安全/数据存储/双内核编辑器桥接架构（唯一工程真相源）
+    ├── adr/                 # 架构决策记录（ADR-001 ~ ADR-007）
+    ├── audits/              # 独立架构审查、代码质量审查与架构漂移报告
+    ├── development/         # 里程碑定义、开发路线图、任务拆解与下一版本迭代计划
+    ├── qa/                  # 测试计划、测试报告与已知问题清单
+    └── release/             # 发布就绪检查清单、发布说明与部署回滚指南
 ```
 
 ### 3. 本地开发编译与测试
 ```powershell
-# 1. 构建离线前端编辑器（产物输出至 src/MKNote.App/Assets/EditorWeb）
+# 1. 前端类型检查（含测试文件）、14 项零依赖单元测试与离线打包（输出至 src/MKNote.App/Assets/EditorWeb）
 cd src/MKNote.EditorWeb
 npm install
-npx tsc --noEmit
+npm run typecheck
+npm test
 npm run build
 cd ../..
 
-# 2. 运行全部单元与集成测试（17/17）
+# 2. 运行全部后端单元与集成测试（32 项 xUnit [Fact]，合计全端 46 项自动化测试）
 dotnet test tests/MKNote.Tests/MKNote.Tests.csproj -c Release
 
 # 3. 编译 WinUI 3 桌面端 (x64)
@@ -183,8 +200,9 @@ dotnet build src/MKNote.App/MKNote.App.csproj -c Release -p:Platform=x64
 
 ### 4. 发布 Windows x64 独立安装包
 ```powershell
-# 1. 发布自包含 Release 目录
-dotnet publish src/MKNote.App/MKNote.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -o dist/publish-x64
+# 1. 发布自包含 Release 目录并同步开源许可声明
+dotnet publish src/MKNote.App/MKNote.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o dist/publish-x64
+Copy-Item THIRD-PARTY-NOTICES.txt -Destination dist/publish-x64/THIRD-PARTY-NOTICES.txt -Force
 
 # 2. 使用 Inno Setup 6 生成安装包（输出至 dist/MKNoteNext_Setup_v1.0.0_x64.exe）
 iscc installer/MKNoteNext.iss

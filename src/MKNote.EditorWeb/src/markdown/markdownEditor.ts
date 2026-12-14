@@ -12,6 +12,8 @@ import katex from 'katex';
 import mermaid from 'mermaid';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
+import { escapeHtml, sanitizeHtmlForRender, sanitizeUrl } from '../utils/htmlSanitizer';
+import { DeferredNoteEmitter, installClipboardRegisters, parseVimSetLineNumberOption, resolveVimTargetVisualLine } from '../utils/vimHelpers';
 import { collectMdVisualLines, createMdVisualLineNumbersExtension, jumpToMdVisualLine, measureDomVisualRows } from './mdVisualLineNumbers';
 import { EMOJI_COMPLETION_LIST, lookupEmoji } from './emojiCatalog';
 import {
@@ -180,7 +182,10 @@ class InlineImageWidget extends WidgetType {
     }
 
     const img = document.createElement('img');
-    img.src = this.url;
+    const safeImgSrc = sanitizeUrl(this.url, true);
+    if (safeImgSrc) {
+      img.src = safeImgSrc;
+    }
     img.alt = this.alt;
     img.title = '点击图片左半边将光标置于左侧，右半边置于右侧（Backspace 可直接删除）';
 
@@ -510,7 +515,9 @@ export class MarkdownEditorController {
   private keyBuffer = '';
   private clipboardCache = '';
   private vimExtensionsRegistered = false;
-  private debounceTimer: number | null = null;
+  private readonly contentEmitter = new DeferredNoteEmitter((payload) => {
+    hostBridge.postEvent('doc.contentChanged', payload);
+  }, 240);
   private splitRenderTimer: number | null = null;
   private statsTimer: number | null = null;
   private suppressEmit = false;
@@ -661,6 +668,7 @@ export class MarkdownEditorController {
     Vim.mapCommand('gP', 'action', 'mkPasteMoveAfter', { after: false, isEdit: true }, { context: 'normal' });
 
     Vim.defineAction('mkSaveAndCloseTab', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
       this.vimCallbacks.onStatusFeedback('ZZ 已保存并关闭当前标签');
     });
@@ -703,46 +711,21 @@ export class MarkdownEditorController {
 
     // 2. 系统剪贴板寄存器 "+ 与 "* 桥接（'+' 在 codemirror-vim 中已内置，需通过 registerController 安全覆写，切勿调用 defineRegister('+') 以免抛错中断初始化）
     try {
-      const createClipboardRegister = () => {
-        const reg = {
-          keyBuffer: [] as string[],
-          insertModeChanges: [] as any[],
-          searchQueries: [] as string[],
-          linewise: false,
-          blockwise: false,
-          setText: (text?: string, linewise?: boolean, blockwise?: boolean) => {
-            const val = text ?? '';
-            this.clipboardCache = val;
-            reg.linewise = !!linewise;
-            reg.blockwise = !!blockwise;
-            try { navigator.clipboard?.writeText(val).catch(() => {}); } catch { }
-          },
-          pushText: (text: string, linewise?: boolean) => {
-            this.clipboardCache = (this.clipboardCache || '') + text;
-            if (linewise !== undefined) reg.linewise = !!linewise;
-            try { navigator.clipboard?.writeText(this.clipboardCache).catch(() => {}); } catch { }
-          },
-          pushInsertModeChanges: () => {},
-          pushSearchQuery: () => {},
-          clear: () => { this.clipboardCache = ''; reg.linewise = false; reg.blockwise = false; },
-          toString: () => this.clipboardCache
-        };
-        return reg;
-      };
-      const rc = Vim.getRegisterController();
-      if (rc?.registers) {
-        rc.registers['+'] = createClipboardRegister();
-        rc.registers['*'] = createClipboardRegister();
-      }
+      installClipboardRegisters(
+        Vim.getRegisterController() as any,
+        () => this.clipboardCache,
+        (val) => { this.clipboardCache = val; },
+        (val) => { navigator.clipboard?.writeText(val).catch(() => {}); }
+      );
     } catch { }
 
-    // 3. 行号选项 :set nu / nonu / rnu / nornu
+    // 3. 行号选项 :set nu / nonu（固定视觉行号 1, 2, 3...，:set rnu 仅提示不支持且不落盘）
     try {
       Vim.defineOption('number', false, 'boolean', ['nu'], (val) => {
         if (typeof val === 'boolean') {
-          this.setLineNumbers(val, this.vimConfig.relativeLineNumbers);
-          this.onLineNumberChanged?.(val, this.vimConfig.relativeLineNumbers);
-          this.vimCallbacks.onStatusFeedback(val ? ':set number 已开启文档行号' : ':set nonumber 已关闭绝对行号');
+          this.setLineNumbers(val, false);
+          this.onLineNumberChanged?.(val, false);
+          this.vimCallbacks.onStatusFeedback(val ? ':set number 已开启固定视觉行号' : ':set nonumber 已关闭文档行号');
         }
         return this.showLineNumbers;
       });
@@ -750,11 +733,10 @@ export class MarkdownEditorController {
     try {
       Vim.defineOption('relativenumber', false, 'boolean', ['rnu'], (val) => {
         if (typeof val === 'boolean') {
-          this.setLineNumbers(this.showLineNumbers, val);
-          this.onLineNumberChanged?.(this.showLineNumbers, val);
-          this.vimCallbacks.onStatusFeedback(val ? ':set relativenumber 已开启相对行号' : ':set norelativenumber 已关闭相对行号');
+          const parsed = parseVimSetLineNumberOption(val ? 'rnu' : 'nornu', this.showLineNumbers);
+          this.vimCallbacks.onStatusFeedback(parsed.feedback);
         }
-        return this.vimConfig.relativeLineNumbers;
+        return false;
       });
     } catch { }
 
@@ -762,31 +744,29 @@ export class MarkdownEditorController {
     try {
       Vim.defineEx('move', 'm', (_cm, params) => {
         if (!this.view) return;
-        const raw = (params.input || '').trim();
         const snap = collectMdVisualLines(this.view);
-        let targetVisual = (params.line ?? 0) + 1;
-        if (raw === '$') {
-          targetVisual = snap.all.length;
-        } else if (/^\d+$/.test(raw)) {
-          targetVisual = parseInt(raw, 10);
-        } else if (/^([+-])(\d*)$/.test(raw)) {
-          const m = /^([+-])(\d*)$/.exec(raw)!;
-          const delta = m[2] ? parseInt(m[2], 10) : 1;
-          targetVisual = snap.curVisualNo + (m[1] === '+' ? delta : -delta);
-        }
+        const targetVisual = resolveVimTargetVisualLine(
+          params.input || '',
+          snap.curVisualNo,
+          snap.all.length,
+          params.line
+        );
         const res = jumpToMdVisualLine(this.view, targetVisual);
         this.vimCallbacks.onStatusFeedback(`已跳转至第 ${res.lineNo} / ${res.total} 行`);
       });
     } catch { }
     Vim.defineEx('write', 'w', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('doc.forceSaveRequested');
       this.vimCallbacks.onStatusFeedback(':w 已写入并创建本地版本快照');
     });
     Vim.defineEx('wq', 'wq', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
       this.vimCallbacks.onStatusFeedback(':wq 已保存并关闭当前标签');
     });
     Vim.defineEx('xit', 'x', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
       this.vimCallbacks.onStatusFeedback(':x 已保存并关闭当前标签');
     });
@@ -799,10 +779,12 @@ export class MarkdownEditorController {
       this.vimCallbacks.onStatusFeedback(':close 关闭当前标签页');
     });
     Vim.defineEx('wqall', 'wqa', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseAllTabs' });
       this.vimCallbacks.onStatusFeedback(':wqa 已保存并关闭全部标签页');
     });
     Vim.defineEx('qall', 'qa', () => {
+      this.flushPendingEmit();
       hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseAllTabs' });
       this.vimCallbacks.onStatusFeedback(':qa 已关闭全部标签页');
     });
@@ -1029,6 +1011,9 @@ export class MarkdownEditorController {
   }
 
   load(noteId: string, content: string, readOnly: boolean, mode: MdViewMode = 'live'): void {
+    // 切换笔记前先同步刷出旧笔记未发送的防抖正文并取消挂起渲染/统计定时器，杜绝跨笔记覆写（CQR-01）
+    this.flushPendingEmit();
+    this.cancelAuxTimers();
     this.noteId = noteId;
     this.mode = (mode === 'split' || mode === 'reading') ? mode : 'live';
 
@@ -1360,14 +1345,24 @@ export class MarkdownEditorController {
     }
     this.propsPanel.classList.remove('hidden');
     const lines = m[1].split('\n').filter((l) => l.includes(':'));
-    this.propsBody.innerHTML = lines
-      .map((l) => {
-        const idx = l.indexOf(':');
-        const k = l.slice(0, idx).trim();
-        const v = l.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
-        return `<span class="prop-row"><span class="prop-key">${k}:</span><span class="prop-val">${v || '—'}</span></span>`;
-      })
-      .join('');
+    // 使用纯 DOM textContent 构造属性面板，杜绝 Frontmatter 触发 HTML/XSS 注入
+    const frag = document.createDocumentFragment();
+    for (const l of lines) {
+      const idx = l.indexOf(':');
+      const k = l.slice(0, idx).trim();
+      const v = l.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+      const row = document.createElement('span');
+      row.className = 'prop-row';
+      const keyEl = document.createElement('span');
+      keyEl.className = 'prop-key';
+      keyEl.textContent = `${k}:`;
+      const valEl = document.createElement('span');
+      valEl.className = 'prop-val';
+      valEl.textContent = v || '—';
+      row.append(keyEl, valEl);
+      frag.appendChild(row);
+    }
+    this.propsBody.replaceChildren(frag);
   }
 
   private insertFootnoteSmart(): void {
@@ -1412,31 +1407,36 @@ export class MarkdownEditorController {
 
   private async renderReadingView(md: string): Promise<void> {
     let body = md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+    // 使用本次渲染唯一 nonce 作为占位符前缀，防止正文预埋字面量劫持回填（CQR-11）
+    const nonce = Math.random().toString(36).slice(2, 10);
 
     // 1. 提取 Mermaid 块（先于代码块掩码，保留独立渲染）
     const mermaidBlocks: string[] = [];
     body = body.replace(/```mermaid\r?\n([\s\S]*?)```/g, (_, code) => {
       const idx = mermaidBlocks.length;
       mermaidBlocks.push(code.trim());
-      return `@@MERMAID_${idx}@@`;
+      return `@@MK_MERMAID_${nonce}_${idx}@@`;
     });
 
     // 2. 暂存普通围栏代码块，防止内部语法被扩展预处理误改
     const { masked, blocks: fencedBlocks } = maskFencedCodeBlocks(body);
     body = masked;
 
-    // 3. 块级数学公式与行内数学公式
+    // 3. 块级数学公式与行内数学公式（统一占位，待 HTML 净化后再安全回填以完整保留 KaTeX 输出）
     const mathBlocks: string[] = [];
     body = body.replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => {
       const idx = mathBlocks.length;
       try { mathBlocks.push(katex.renderToString(expr.trim(), { displayMode: true, throwOnError: false })); }
-      catch { mathBlocks.push(`<pre>${expr}</pre>`); }
-      return `@@MATHBLOCK_${idx}@@`;
+      catch { mathBlocks.push(`<pre>${escapeHtml(expr)}</pre>`); }
+      return `@@MK_MATHBLOCK_${nonce}_${idx}@@`;
     });
 
+    const mathInlines: string[] = [];
     body = body.replace(/(?<![\\$])\$([^\n$]+?)\$(?!\$)/g, (_, expr) => {
-      try { return katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false }); }
-      catch { return expr; }
+      const idx = mathInlines.length;
+      try { mathInlines.push(katex.renderToString(expr.trim(), { displayMode: false, throwOnError: false })); }
+      catch { mathInlines.push(escapeHtml(expr)); }
+      return `@@MK_MATHINLINE_${nonce}_${idx}@@`;
     });
 
     // 4. 扩展语法预处理：脚注定义、自定义标题 ID、定义列表、Emoji 短代码与脚注引用
@@ -1446,7 +1446,7 @@ export class MarkdownEditorController {
 
     body = body.replace(/\[\[([^\]\|#]+)(?:#([^\]\|]+))?(?:\|([^\]]+))?\]\]/g, (_, target, _head, alias) => {
       const label = (alias || target).trim();
-      return `<a class="wikilink" data-target="${target.trim()}">${label}</a>`;
+      return `<a class="wikilink" data-target="${escapeHtml(target.trim())}">${escapeHtml(label)}</a>`;
     });
 
     body = body.replace(/(?<!\\)==([^=\n]+)==/g, '<mark>$1</mark>');
@@ -1457,18 +1457,24 @@ export class MarkdownEditorController {
     // 5. CommonMark + GFM 渲染（支持表格、删除线、任务列表、自动链接、转义字符、换行）
     let html = await marked.parse(body, { gfm: true, breaks: true });
 
-    html = html.replace(/<blockquote>\s*<p>\[!(note|tip|info|warning|danger|quote)\]\s*([^\n<]*)/gi,
-      (_, type, title) => `<div class="callout callout-${type.toLowerCase()}"><div class="callout-title">${title || type.toUpperCase()}</div><p>`);
+    html = html.replace(/<blockquote>\s*<p>\[!(note|tip|info|warning|danger|quote)\]\s*([^\n<]*)([\s\S]*?)<\/blockquote>/gi,
+      (_, type, title, rest) => `<div class="callout callout-${type.toLowerCase()}"><div class="callout-title">${escapeHtml(title || type.toUpperCase())}</div><p>${rest}</div>`);
 
     // 6. 后处理：挂载自定义标题 ID、代码块复制头、文末脚注区
     html = postprocessExtendedHtml(html, footnoteDefs, inlineExt.orderedFootnoteIds);
 
+    // 7. 渲染前严格白名单/黑名单 HTML 净化（阻断外部导入 Markdown 中的原始 HTML XSS 载荷）
+    html = sanitizeHtmlForRender(html);
+
     mathBlocks.forEach((rendered, i) => {
-      html = html.replace(`@@MATHBLOCK_${i}@@`, rendered);
+      html = html.replace(`@@MK_MATHBLOCK_${nonce}_${i}@@`, () => rendered);
+    });
+    mathInlines.forEach((rendered, i) => {
+      html = html.replace(`@@MK_MATHINLINE_${nonce}_${i}@@`, () => rendered);
     });
 
     mermaidBlocks.forEach((_, i) => {
-      html = html.replace(`@@MERMAID_${i}@@`, `<div class="mermaid-block" data-mermaid-idx="${i}"></div>`);
+      html = html.replace(`@@MK_MERMAID_${nonce}_${i}@@`, () => `<div class="mermaid-block" data-mermaid-idx="${i}"></div>`);
     });
 
     this.readingInnerEl.innerHTML = html;
@@ -1480,7 +1486,9 @@ export class MarkdownEditorController {
         const { svg } = await mermaid.render(`mmd_${Date.now()}_${i}`, mermaidBlocks[i]);
         holder.innerHTML = svg;
       } catch {
-        holder.innerHTML = `<pre>${mermaidBlocks[i]}</pre>`;
+        const pre = document.createElement('pre');
+        pre.textContent = mermaidBlocks[i];
+        holder.replaceChildren(pre);
       }
     }
     this.updateReadingGutterVisibility();
@@ -1614,14 +1622,61 @@ export class MarkdownEditorController {
     }, true);
   }
 
+  /**
+   * 响应宿主 `editor.focus` 指令安全聚焦 Markdown 编辑器（ADR-002）：
+   * 仅在非阅读视图、编辑器存在、非中文 IME 组字态且焦点不在内部查找/命令行输入框时聚焦，避免抢焦或打断输入法。
+   */
+  focus(): void {
+    if (this.mode === 'reading' || !this.view) return;
+    if (this.view.composing) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && (active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.classList.contains('cm-textfield'))) {
+      return;
+    }
+    this.view.focus();
+  }
+
+  /** 立即同步派发尚未落盘的防抖编辑（用于切笔记、`:w`/`:wq`、`Ctrl+S` 与锁屏前）。 */
+  flushPendingEmit(): void {
+    this.contentEmitter.flush();
+  }
+
+  /**
+   * 锁屏/清空态彻底清理 Markdown 编辑器状态、阅读 DOM、属性面板与内存剪贴板缓存（CQR-02）。
+   */
+  clear(): void {
+    this.flushPendingEmit();
+    this.cancelAuxTimers();
+    this.noteId = '';
+    this.clipboardCache = '';
+    this.keyBuffer = '';
+    if (this.view) {
+      this.suppressEmit = true;
+      this.view.setState(EditorState.create({ doc: '' }));
+      this.suppressEmit = false;
+    }
+    this.readingInnerEl.innerHTML = '';
+    this.readingGutterEl.innerHTML = '';
+    this.propsBody.innerHTML = '';
+    this.propsPanel.classList.add('hidden');
+  }
+
+  private cancelAuxTimers(): void {
+    if (this.splitRenderTimer !== null) {
+      window.clearTimeout(this.splitRenderTimer);
+      this.splitRenderTimer = null;
+    }
+    if (this.statsTimer !== null) {
+      window.clearTimeout(this.statsTimer);
+      this.statsTimer = null;
+    }
+    if (this.readingGutterRaf !== null) {
+      cancelAnimationFrame(this.readingGutterRaf);
+      this.readingGutterRaf = null;
+    }
+  }
+
   private scheduleEmit(markdownText: string): void {
-    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => {
-      hostBridge.postEvent('doc.contentChanged', {
-        noteId: this.noteId,
-        content: markdownText,
-        plainText: markdownText
-      });
-    }, 240);
+    this.contentEmitter.schedule(this.noteId, markdownText, markdownText);
   }
 }

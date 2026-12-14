@@ -1,5 +1,8 @@
 # MKNote Next 技术架构与开发规范文档
 
+> [!NOTE]
+> **历史规格快照提示（`OQ-008`）**：本文档保留作为 v1.0 早期设计历史参考。当前项目的**唯一权威工程架构真相源**已迁至 [docs/architecture/](./architecture/system-architecture.md)（含安全、存储与双内核桥接专项架构）、[docs/SITEMAP.md](./SITEMAP.md)、[docs/adr/](./adr/ADR-001-editorweb-zero-dep-testing.md) 及 [AGENTS.md](../AGENTS.md)。
+
 > **版本**：v1.0.0  
 > **技术栈**：C# 14 / .NET 10 + WinUI 3 (Windows App SDK 1.8) + SQLCipher (AES-256) + WebView2 (TipTap 2 + CodeMirror 6 + KaTeX + Mermaid)  
 > **产品定位**：100% 本地离线优先、全库加密落盘、双文档内核（富文本 + Markdown）、支持灵活三栏拖动布局、深浅双态特色背景、事务级批量管理、严格判重导入与精准导出、多策略 E2EE 群晖 NAS / WebDAV 同步的现代 Windows 桌面知识库。

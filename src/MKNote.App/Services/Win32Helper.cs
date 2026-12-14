@@ -8,10 +8,13 @@ namespace MKNote.App.Services;
 internal static partial class Win32Helper
 {
     public const int WM_HOTKEY = 0x0312;
+    public const uint WM_NCDESTROY = 0x0082;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
     public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_WIN = 0x0008;
     public const uint MOD_NOREPEAT = 0x4000;
+    public const int SW_RESTORE = 9;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct LASTINPUTINFO
@@ -35,6 +38,17 @@ internal static partial class Win32Helper
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetForegroundWindow(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint GetForegroundWindow();
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool IsIconic(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ShowWindow(nint hWnd, int nCmdShow);
 
     public static TimeSpan GetSystemIdleTime()
     {

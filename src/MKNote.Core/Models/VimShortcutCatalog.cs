@@ -114,8 +114,7 @@ public static class VimShortcutCatalog
         new() { Id = "vim_tab_nav", Category = "标签与行号", Description = "切换下/上一个标签页或第 N 个标签页（:tabn / :tabp / :bn / :bp）", Mode = "normal", DefaultKeys = "gt / gT / #gt", ActionTarget = "", Editable = false },
         new() { Id = "vim_tab_ex", Category = "标签与行号", Description = "新建/关闭/仅保留当前标签页、移动标签与列出缓冲区", Mode = "ex", DefaultKeys = ":tabnew / :tabc / :tabo / :ls", ActionTarget = "", Editable = false },
         new() { Id = "vim_sp_ex", Category = "标签与行号", Description = "Markdown 下切换左右分屏实时预览视图", Mode = "ex", DefaultKeys = ":sp / :vs", ActionTarget = "", Editable = false },
-        new() { Id = "vim_set_nu", Category = "标签与行号", Description = "开启或关闭文档绝对行号（同步保存到偏好设置）", Mode = "ex", DefaultKeys = ":set nu / :set nonu", ActionTarget = "", Editable = false },
-        new() { Id = "vim_set_rnu", Category = "标签与行号", Description = "开启或关闭 Vim 相对行号（同步保存到偏好设置）", Mode = "ex", DefaultKeys = ":set rnu / :set nornu", ActionTarget = "", Editable = false },
+        new() { Id = "vim_set_nu", Category = "标签与行号", Description = "开启或关闭文档固定视觉行号（1, 2, 3...，同步保存到偏好设置）", Mode = "ex", DefaultKeys = ":set nu / :set nonu", ActionTarget = "", Editable = false },
 
         // 应用全局快捷操作（固定保护，不可修改）
         new() { Id = "app_search", Category = "固定全局快捷键", Description = "聚焦顶部全库精确搜索框（固定保护）", Mode = "global", DefaultKeys = "Ctrl+K", ActionTarget = "", Editable = false },
@@ -140,9 +139,12 @@ public static class VimShortcutCatalog
             }
         }
 
-        // Also include user-added custom bindings not in default catalog (excluding reserved app hotkeys)
+        // 合并用户自定义键位（过滤已退役的内置相对行号 ID 与系统保留键，避免历史配置回弹）
         var defaultIds = defaults.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var extra in savedList.Where(s => !defaultIds.Contains(s.Id) && !ShortcutGuard.IsReservedAppShortcut(s.EffectiveKeys)))
+        foreach (var extra in savedList.Where(s =>
+            !defaultIds.Contains(s.Id) &&
+            !string.Equals(s.Id, "vim_set_rnu", StringComparison.OrdinalIgnoreCase) &&
+            !ShortcutGuard.IsReservedAppShortcut(s.EffectiveKeys)))
         {
             defaults.Add(extra);
         }

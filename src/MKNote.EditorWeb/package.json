@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "node scripts/run-tests.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.6",

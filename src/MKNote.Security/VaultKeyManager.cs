@@ -33,7 +33,7 @@ public sealed class PortableVaultPassphraseRequiredException : CryptographicExce
 /// 负责通过 Windows DPAPI（MKVK）、免口令便携信封（MKVP）或强口令派生信封（MKP2）保护密钥文件，
 /// 并为 SQLCipher 整库及每个二进制正文/图片 BLOB 提供 AES-256-GCM 独立加密，确保磁盘零明文残留。
 /// </summary>
-public sealed class VaultKeyManager
+public sealed class VaultKeyManager : IDisposable
 {
     private static readonly byte[] DpapiEntropy = "MKNoteNext.LocalVault.DPAPI.v1::9f4e2a7c"u8.ToArray();
     // 便携模式既有免口令信封常量：用于 100% 向下兼容已有 MKVP 便携库，严禁改动以免破坏老数据；
@@ -45,21 +45,26 @@ public sealed class VaultKeyManager
     private static readonly byte[] KeyFilePortablePassphraseMagic = "MKP2"u8.ToArray();
     private const int PortableKdfIterations = 310_000;
     private const int SaltSizeBytes = 16;
+    // MKP2 最小有效长度：[4B "MKP2"][16B salt][4B "MKB1"][12B nonce][16B tag][32B VMK 密文] = 84 字节
+    private const int MinPassphraseKeyFileLength = 4 + SaltSizeBytes + 4 + 12 + 16 + 32;
 
     private readonly byte[] _masterKey;
+    private readonly string _sqlCipherPasswordHex;
 
     private VaultKeyManager(byte[] masterKey, VaultKeyProtectionMode protectionMode)
     {
         _masterKey = masterKey;
+        _sqlCipherPasswordHex = "x'" + Convert.ToHexStringLower(_masterKey) + "'";
         ProtectionMode = protectionMode;
     }
 
     public VaultKeyProtectionMode ProtectionMode { get; private set; }
 
-    public string SqlCipherPasswordHex => "x'" + Convert.ToHexStringLower(_masterKey) + "'";
+    public string SqlCipherPasswordHex => _sqlCipherPasswordHex;
 
     /// <summary>
-    /// 检测指定知识库目录的 vault.key 是否已启用 MKP2 强口令保护（需在初始化前提示用户输入主口令）。
+    /// 检测指定知识库目录的 vault.key 是否为完整有效的 MKP2 强口令信封（需在初始化前提示用户输入主口令）。
+    /// 对长度不足 84 字节的损坏/截断文件返回 false，交由 LoadOrCreate 明确报告信封损坏而非误入口令提示。
     /// </summary>
     public static bool RequiresPortablePassphrase(string vaultRootPath)
     {
@@ -68,6 +73,7 @@ public sealed class VaultKeyManager
         try
         {
             using var fs = File.OpenRead(keyFile);
+            if (fs.Length < MinPassphraseKeyFileLength) return false;
             Span<byte> header = stackalloc byte[4];
             if (fs.Read(header) < 4) return false;
             return header.SequenceEqual(KeyFilePortablePassphraseMagic);
@@ -82,6 +88,30 @@ public sealed class VaultKeyManager
     {
         Directory.CreateDirectory(vaultRootPath);
         var keyFile = Path.Combine(vaultRootPath, "vault.key");
+        var bakFile = keyFile + ".bak";
+        var dbFile = Path.Combine(vaultRootPath, "vault.db");
+
+        // 掉电自愈保护（CQR-30）：若 FAT32/exFAT 移动盘掉电导致 vault.key 缺失但 vault.key.bak 尚存，
+        // 优先校验并从 .bak 恢复；若 vault.db 已存在却同时缺失 vault.key 与 .bak，拒绝生成新密钥以防永久损毁既有加密库。
+        if (!File.Exists(keyFile))
+        {
+            if (File.Exists(bakFile))
+            {
+                var bakBytes = File.ReadAllBytes(bakFile);
+                if (IsValidKeyEnvelopeHeader(bakBytes))
+                {
+                    WriteKeyFileAtomic(keyFile, bakBytes);
+                }
+                else
+                {
+                    throw new CryptographicException("vault.key 缺失且备份文件 vault.key.bak 已损坏，已拒绝生成新密钥以保护现有知识库。");
+                }
+            }
+            else if (File.Exists(dbFile))
+            {
+                throw new InvalidOperationException("检测到已有加密数据库 vault.db 但缺失主密钥文件 vault.key，为防止覆盖损毁现有数据已拒绝生成新密钥；请从备份恢复 vault.key。");
+            }
+        }
 
         if (File.Exists(keyFile))
         {
@@ -98,8 +128,11 @@ public sealed class VaultKeyManager
                 var unwrapped = DecryptWithKey(raw[4..], PortableEnvelopeKey);
                 return new VaultKeyManager(unwrapped, VaultKeyProtectionMode.PortableEnvelope);
             }
-            if (raw.Length > 4 + SaltSizeBytes && raw.AsSpan(0, 4).SequenceEqual(KeyFilePortablePassphraseMagic))
+            if (raw.Length >= 4 && raw.AsSpan(0, 4).SequenceEqual(KeyFilePortablePassphraseMagic))
             {
+                if (raw.Length < MinPassphraseKeyFileLength)
+                    throw new CryptographicException("vault.key (MKP2) 长度异常或已截断损坏，无法解锁。");
+
                 if (string.IsNullOrEmpty(portablePassphrase))
                     throw new PortableVaultPassphraseRequiredException();
 
@@ -180,7 +213,39 @@ public sealed class VaultKeyManager
 
     public byte[] DecryptBlob(ReadOnlySpan<byte> cipherBytes) => DecryptWithKey(cipherBytes, _masterKey);
 
-    public byte[] EncryptString(string text) => EncryptBlob(Encoding.UTF8.GetBytes(text ?? string.Empty));
+    public byte[] EncryptString(string text)
+    {
+        var plainBytes = Encoding.UTF8.GetBytes(text ?? string.Empty);
+        try
+        {
+            return EncryptBlob(plainBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
+    }
+
+    private bool _disposed;
+
+    /// <summary>释放并清零托管堆中的 256 位主密钥缓冲（CQR-20）。</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CryptographicOperations.ZeroMemory(_masterKey);
+    }
+
+    private static bool IsValidKeyEnvelopeHeader(byte[] raw)
+    {
+        if (raw.Length <= 4) return false;
+        var magic = raw.AsSpan(0, 4);
+        if (magic.SequenceEqual(KeyFileDpapiMagic) || magic.SequenceEqual(KeyFilePortableMagic))
+            return true;
+        if (magic.SequenceEqual(KeyFilePortablePassphraseMagic))
+            return raw.Length >= MinPassphraseKeyFileLength;
+        return false;
+    }
 
     public string DecryptString(ReadOnlySpan<byte> cipherBytes)
     {
@@ -216,11 +281,45 @@ public sealed class VaultKeyManager
         }
     }
 
+    /// <summary>
+    /// 掉电安全原子写入 vault.key：先留存 .bak 备份，再以 WriteThrough + Flush(true) 落盘临时文件并回读校验一致后再原子替换，
+    /// 最大限度避免 U 盘便携模式热拔插或掉电导致密钥损坏。
+    /// </summary>
     private static void WriteKeyFileAtomic(string keyFile, byte[] data)
     {
-        var tmp = keyFile + ".tmp";
-        File.WriteAllBytes(tmp, data);
-        File.Move(tmp, keyFile, overwrite: true);
+        var tmp = keyFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var bak = keyFile + ".bak";
+        bool createdBak = false;
+        try
+        {
+            if (File.Exists(keyFile))
+            {
+                File.Copy(keyFile, bak, overwrite: true);
+                createdBak = true;
+            }
+
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                fs.Write(data, 0, data.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            var readBack = File.ReadAllBytes(tmp);
+            if (!readBack.AsSpan().SequenceEqual(data))
+                throw new IOException("vault.key 写入回读校验失败，已保留原密钥文件。");
+
+            File.Move(tmp, keyFile, overwrite: true);
+
+            if (createdBak)
+            {
+                try { if (File.Exists(bak)) File.Delete(bak); } catch { }
+            }
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     private static byte[] EncryptWithKey(ReadOnlySpan<byte> plain, ReadOnlySpan<byte> key)

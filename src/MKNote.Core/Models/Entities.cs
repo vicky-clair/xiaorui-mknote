@@ -161,6 +161,8 @@ public sealed class SyncSettings
     public string ProtectedPasswordBase64 { get; set; } = string.Empty;
     /// <summary>是否仅对局域网私网地址放行自签名 HTTPS 证书（新配置默认关闭，公网地址始终强制校验合法 TLS 证书）。</summary>
     public bool AllowSelfSignedLanCert { get; set; } = false;
+    /// <summary>局域网自签名 WebDAV 证书首次信任固定（TOFU）的 SHA-256 指纹；指纹变动时阻断连接并发出 MITM 告警。</summary>
+    public string WebDavPinnedCertSha256 { get; set; } = string.Empty;
     public bool EnableE2EE { get; set; } = true;
     /// <summary>经本地加密保护的 E2EE 同步主密码。</summary>
     public string ProtectedE2eePassphraseBase64 { get; set; } = string.Empty;
@@ -203,6 +205,7 @@ public sealed class AppSettings
     public bool AutoStartWithWindows { get; set; } = false;
     public bool CloseToTray { get; set; } = true;
     public bool MinimizeToTray { get; set; } = true;
+    /// <summary>历史预留兼容字段（编辑器选区工具条已内置，保留属性确保既有 settings JSON 反序列化零报错，见 ADR-006）。</summary>
     public bool ShowFloatingToolbar { get; set; } = false;
     public bool EnableAppLock { get; set; } = false;
     public bool UseWindowsHello { get; set; } = false;

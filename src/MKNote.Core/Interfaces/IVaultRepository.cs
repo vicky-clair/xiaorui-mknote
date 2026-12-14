@@ -92,18 +92,35 @@ public interface IVaultRepository
     Task UpsertSyncedCategoryAsync(CategoryItem category, CancellationToken ct = default);
     Task UpsertSyncedNoteAsync(NoteItem note, string content, CancellationToken ct = default);
     Task<IReadOnlyList<(string Sha256, string MimeType, byte[] Data)>> ExportAllMediaBlobsAsync(CancellationToken ct = default);
+    /// <summary>仅列举本地加密媒体池中全部 SHA-256 摘要（不解密二进制载荷，供增量同步防 OOM）。</summary>
+    Task<IReadOnlyList<string>> ListMediaBlobHashesAsync(CancellationToken ct = default);
+    /// <summary>按 SHA-256 单项流式读取并解密指定媒体对象，供增量同步按差集逐个上传。</summary>
+    Task<(string Sha256, string MimeType, byte[] Data)?> ExportSingleMediaBlobAsync(string sha256, CancellationToken ct = default);
     Task ImportMediaBlobAsync(string sha256, string mimeType, byte[] data, CancellationToken ct = default);
     Task<IReadOnlyDictionary<string, DateTimeOffset>> GetNoteTombstonesAsync(CancellationToken ct = default);
     Task UpsertNoteTombstonesAsync(IReadOnlyDictionary<string, DateTimeOffset> tombstones, CancellationToken ct = default);
     Task PruneOldTombstonesAsync(TimeSpan maxAge, CancellationToken ct = default);
+    /// <summary>读取全库笔记的上次成功同步基线摘要（note_id -> last_synced_sha256），用于三向冲突检测。</summary>
+    Task<IReadOnlyDictionary<string, string>> GetSyncBaselinesAsync(CancellationToken ct = default);
+    /// <summary>批量写入或更新笔记的同步基线摘要。</summary>
+    Task UpsertSyncBaselinesAsync(IReadOnlyDictionary<string, string> baselines, CancellationToken ct = default);
     string ProtectSecret(string plainText);
     string UnprotectSecret(string protectedBase64);
 
     // Revisions & Templates & Settings
     Task<IReadOnlyList<NoteRevisionItem>> GetRevisionsAsync(string noteId, CancellationToken ct = default);
     Task<string> ReadRevisionContentAsync(string revisionId, CancellationToken ct = default);
+    /// <summary>彻底删除指定笔记在 revisions.db 中的全部历史版本快照（启用单篇加密时可选清理旧明文快照）。</summary>
+    Task DeleteNoteRevisionsAsync(string noteId, CancellationToken ct = default);
     Task<IReadOnlyList<NoteTemplateItem>> GetTemplatesAsync(CancellationToken ct = default);
     Task<AppSettings> LoadSettingsAsync(CancellationToken ct = default);
     Task SaveSettingsAsync(AppSettings settings, CancellationToken ct = default);
     Task<string> CreateLocalBackupAsync(string? targetDir = null, CancellationToken ct = default);
+    /// <summary>执行自动定时加密备份（先写验包后按严格命名正则轮转保留最新 maxBackupCount 份）。</summary>
+    Task<string> CreateAutoBackupAsync(string? targetDir = null, int maxBackupCount = 15, CancellationToken ct = default);
+    /// <summary>解析目标目录中最新合规自动备份的 UTC 时间戳（无记录时返回 null）。</summary>
+    DateTimeOffset? GetLatestAutoBackupUtc(string? targetDir = null);
+
+    /// <summary>清空常驻内存的全文检索明文缓存（锁屏时必须调用，防止明文滞留内存）。</summary>
+    void ClearSearchCache();
 }

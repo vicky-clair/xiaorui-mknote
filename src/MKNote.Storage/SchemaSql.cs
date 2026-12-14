@@ -117,6 +117,13 @@ internal static class SchemaSql
             PRIMARY KEY (entity_type, entity_id)
         );
 
+        -- 三向同步基线表（纯增量向后兼容）：仅记录每篇笔记上次成功同步的 SHA-256 摘要，消除墙钟偏差与首次同步静默覆盖（TASK-M2-02）
+        CREATE TABLE IF NOT EXISTS sync_baselines (
+            note_id            TEXT PRIMARY KEY,
+            last_synced_sha256 TEXT NOT NULL,
+            synced_at          INTEGER NOT NULL
+        );
+
         CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
             note_id UNINDEXED,
             title,

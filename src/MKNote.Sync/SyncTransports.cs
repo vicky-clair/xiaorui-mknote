@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Xml.Linq;
 
@@ -15,6 +18,12 @@ public interface ISyncTransport : IDisposable
     Task<IReadOnlyList<string>> ListFilesAsync(string relativeDir, CancellationToken ct = default);
     Task<byte[]?> ReadFileAsync(string relativePath, CancellationToken ct = default);
     Task WriteFileAsync(string relativePath, byte[] data, CancellationToken ct = default);
+    /// <summary>
+    /// 乐观并发条件写（TASK-M2-02）：WebDAV 在已观测到该路径 ETag 时附带 If-Match 头防双端覆盖；
+    /// 本地/SMB 目录传输默认退化为普通原子替换写入。
+    /// </summary>
+    Task WriteFileConditionalAsync(string relativePath, byte[] data, CancellationToken ct = default) =>
+        WriteFileAsync(relativePath, data, ct);
     Task DeleteFileAsync(string relativePath, CancellationToken ct = default);
 }
 
@@ -122,10 +131,29 @@ public sealed class WebDavSyncTransport : ISyncTransport
     private readonly SemaphoreSlim _dirInitLock = new(1, 1);
     private bool _rootEnsured;
 
-    public WebDavSyncTransport(string endpointUrl, string remotePath, string username, string password, bool allowSelfSignedLanCert)
+    private string _pinnedCertSha256;
+    private readonly Action<string>? _onNewCertPinned;
+    private readonly object _pinLock = new();
+    // 记录最近一次读取/写入观测到的远端 ETag，供 meta/*.mke 条件写（If-Match / If-None-Match）防双端并发覆写（TASK-M2-02 / CQR-05）
+    private const string MissingRemoteSentinel = "__MKNOTE_MISSING__";
+    private const string NonRetryableDataKey = "MKNote.NonRetryableSecurityError";
+    private readonly ConcurrentDictionary<string, string> _observedETags = new(StringComparer.OrdinalIgnoreCase);
+
+    public WebDavSyncTransport(
+        string endpointUrl,
+        string remotePath,
+        string username,
+        string password,
+        bool allowSelfSignedLanCert,
+        string? pinnedCertSha256 = null,
+        Action<string>? onNewCertPinned = null,
+        HttpMessageHandler? customHandler = null)
     {
         if (string.IsNullOrWhiteSpace(endpointUrl))
             throw new ArgumentException("WebDAV 服务器地址不能为空。", nameof(endpointUrl));
+
+        _pinnedCertSha256 = NormalizeCertFingerprint(pinnedCertSha256);
+        _onNewCertPinned = onNewCertPinned;
 
         var cleanBase = endpointUrl.Trim().TrimEnd('/');
         _endpointUri = new Uri(cleanBase + "/", UriKind.Absolute);
@@ -139,29 +167,55 @@ public sealed class WebDavSyncTransport : ISyncTransport
             : "/" + string.Join('/', _remoteSubSegments.Select(Uri.EscapeDataString));
         _baseUri = new Uri(cleanBase + cleanSub + "/", UriKind.Absolute);
 
-        var handler = new SocketsHttpHandler
+        HttpMessageHandler finalHandler;
+        if (customHandler is not null)
         {
-            AllowAutoRedirect = false, // 手动处理重定向以保留 Basic 认证头，避免 301/307 丢凭据
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            MaxConnectionsPerServer = 8,
-            ConnectTimeout = TimeSpan.FromSeconds(20)
-        };
-        if (allowSelfSignedLanCert)
+            finalHandler = customHandler;
+        }
+        else
         {
-            // 仅对局域网私网地址（RFC1918 / Loopback / .local / 无点主机名）放行自签名证书；
-            // 对公网域名与公网 IP 仍强制执行标准 TLS 证书链校验，防止公网中间人攻击（MITM）。
-            handler.SslOptions.RemoteCertificateValidationCallback = (sender, _, _, sslPolicyErrors) =>
+            var handler = new SocketsHttpHandler
             {
-                if (sslPolicyErrors == System.Net.Security.SslPolicyErrors.None)
-                    return true;
-                var targetHost = (sender as System.Net.Security.SslStream)?.TargetHostName;
-                if (string.IsNullOrWhiteSpace(targetHost))
-                    targetHost = _endpointUri.Host;
-                return IsPrivateLanHost(targetHost);
+                AllowAutoRedirect = false, // 手动处理重定向以保留 Basic 认证头，避免 301/307 丢凭据
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                MaxConnectionsPerServer = 8,
+                ConnectTimeout = TimeSpan.FromSeconds(20)
             };
+            if (allowSelfSignedLanCert)
+            {
+                // 仅对局域网私网地址放行自签名证书，且实施 TOFU SHA-256 指纹固定（TASK-M1-06 / ADR-007）：
+                // 首次连接记录指纹；后续指纹变化即阻断连接防止局域网 MITM 欺骗。
+                handler.SslOptions.RemoteCertificateValidationCallback = (sender, cert, _, sslPolicyErrors) =>
+                {
+                    if (sslPolicyErrors == System.Net.Security.SslPolicyErrors.None)
+                        return true;
+                    var targetHost = (sender as System.Net.Security.SslStream)?.TargetHostName;
+                    if (string.IsNullOrWhiteSpace(targetHost))
+                        targetHost = _endpointUri.Host;
+                    if (!IsPrivateLanHost(targetHost))
+                        return false;
+
+                    var fingerprint = cert is not null ? ComputeCertSha256Fingerprint(cert) : string.Empty;
+                    if (string.IsNullOrEmpty(fingerprint))
+                        return false;
+
+                    lock (_pinLock)
+                    {
+                        var decision = EvaluateTofuCertificatePin(_pinnedCertSha256, fingerprint);
+                        if (decision == TofuPinDecision.NewlyPinned)
+                        {
+                            _pinnedCertSha256 = fingerprint;
+                            try { _onNewCertPinned?.Invoke(fingerprint); } catch { }
+                            return true;
+                        }
+                        return decision == TofuPinDecision.Matched;
+                    }
+                };
+            }
+            finalHandler = handler;
         }
 
-        _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(120) };
+        _http = new HttpClient(finalHandler) { Timeout = TimeSpan.FromSeconds(120) };
         _http.DefaultRequestHeaders.ExpectContinue = false; // 避免部分 WebDAV 代理因 100-continue 挂起
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("MKNoteNext-Sync/1.1");
 
@@ -184,8 +238,74 @@ public sealed class WebDavSyncTransport : ISyncTransport
         return new Uri(_baseUri, escaped);
     }
 
+    public enum TofuPinDecision
+    {
+        /// <summary>首次连接无既有指纹，自动记录新指纹并放行。</summary>
+        NewlyPinned,
+        /// <summary>证书 SHA-256 指纹与已固定指纹精确匹配。</summary>
+        Matched,
+        /// <summary>证书指纹与已固定指纹冲突，存在局域网 MITM 风险，必须阻断。</summary>
+        MismatchBlocked
+    }
+
+    public static string NormalizeCertFingerprint(string? raw) =>
+        string.IsNullOrWhiteSpace(raw)
+            ? string.Empty
+            : raw.Replace(":", "", StringComparison.Ordinal).Replace(" ", "", StringComparison.Ordinal).Trim().ToUpperInvariant();
+
+    public static string ComputeCertSha256Fingerprint(X509Certificate cert)
+    {
+        var raw = cert.GetRawCertData();
+        return Convert.ToHexString(SHA256.HashData(raw));
+    }
+
     /// <summary>
-    /// 统一发送 WebDAV 请求：自动处理同源重定向（保留认证头）及 429/502/503/504 临时错误指数退避重试。
+    /// 校验局域网自签名证书 TOFU SHA-256 指纹固定状态（常量时间比对防侧信道）。
+    /// </summary>
+    public static TofuPinDecision EvaluateTofuCertificatePin(string? pinnedSha256, string presentedSha256)
+    {
+        var expected = NormalizeCertFingerprint(pinnedSha256);
+        var actual = NormalizeCertFingerprint(presentedSha256);
+        if (string.IsNullOrEmpty(actual)) return TofuPinDecision.MismatchBlocked;
+        if (string.IsNullOrEmpty(expected)) return TofuPinDecision.NewlyPinned;
+
+        var expBytes = Encoding.ASCII.GetBytes(expected);
+        var actBytes = Encoding.ASCII.GetBytes(actual);
+        if (expBytes.Length != actBytes.Length) return TofuPinDecision.MismatchBlocked;
+        return CryptographicOperations.FixedTimeEquals(expBytes, actBytes)
+            ? TofuPinDecision.Matched
+            : TofuPinDecision.MismatchBlocked;
+    }
+
+    /// <summary>
+    /// 校验 WebDAV 重定向目标是否安全：严禁 https→http 协议降级，严禁跨主机或非标准跨端口重定向以防止 Basic 凭据泄漏。
+    /// 允许同主机路径规范化（如补齐末尾斜杠）或同主机默认端口 http(80)→https(443) 安全升级。
+    /// </summary>
+    public static bool IsSafeRedirect(Uri currentUri, Uri nextUri)
+    {
+        if (nextUri is null || !nextUri.IsAbsoluteUri) return false;
+        if (!string.Equals(nextUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // 严禁 HTTPS -> HTTP 协议降级
+        if (string.Equals(currentUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(nextUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // 严禁跨主机重定向携带认证头
+        if (!string.Equals(currentUri.Host, nextUri.Host, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // 同端口直接放行；若为同主机默认端口 http(80) -> https(443) 升级亦放行
+        if (currentUri.Port == nextUri.Port) return true;
+        return string.Equals(currentUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(nextUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+               currentUri.IsDefaultPort && nextUri.IsDefaultPort;
+    }
+
+    /// <summary>
+    /// 统一发送 WebDAV 请求：仅跟随同源安全重定向（严禁降级与跨源透传认证头），并对 429/502/503/504 执行指数退避重试。
     /// </summary>
     private async Task<HttpResponseMessage> SendWithRetryAsync(
         Func<Uri, HttpRequestMessage> requestFactory,
@@ -201,7 +321,7 @@ public sealed class WebDavSyncTransport : ISyncTransport
             HttpResponseMessage? resp = null;
             try
             {
-                // 最多跟随 3 次重定向（如补齐末尾斜杠或 http -> https 升级）
+                // 最多跟随 3 次同源安全重定向（如补齐末尾斜杠或同主机 http -> https 升级）
                 for (int redirect = 0; redirect < 3; redirect++)
                 {
                     using var req = requestFactory(currentUri);
@@ -218,6 +338,13 @@ public sealed class WebDavSyncTransport : ISyncTransport
                         var location = resp.Headers.Location;
                         if (location is null) break;
                         var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                        if (!IsSafeRedirect(currentUri, nextUri))
+                        {
+                            resp.Dispose();
+                            var secEx = new HttpRequestException($"已拦截不安全的 WebDAV 重定向（禁止跨主机或 HTTPS→HTTP 降级透传凭据）：{currentUri.Scheme}://{currentUri.Host} -> {nextUri.Scheme}://{nextUri.Host}");
+                            secEx.Data[NonRetryableDataKey] = true;
+                            throw secEx;
+                        }
                         resp.Dispose();
                         resp = null;
                         currentUri = nextUri;
@@ -245,7 +372,7 @@ public sealed class WebDavSyncTransport : ISyncTransport
 
                 return resp;
             }
-            catch (HttpRequestException ex) when (attempt < MaxRetries && !ct.IsCancellationRequested)
+            catch (HttpRequestException ex) when (attempt < MaxRetries && !ct.IsCancellationRequested && !IsNonRetryableSecurityException(ex))
             {
                 resp?.Dispose();
                 lastException = ex;
@@ -406,34 +533,108 @@ public sealed class WebDavSyncTransport : ISyncTransport
         return results;
     }
 
+    /// <summary>识别不可重试的安全阻断异常（不安全重定向拦截、TLS/TOFU 证书校验失败），避免重复发凭据与无效退避（CQR-19）。</summary>
+    private static bool IsNonRetryableSecurityException(HttpRequestException ex)
+    {
+        if (ex.Data.Contains(NonRetryableDataKey))
+            return true;
+        for (Exception? cur = ex.InnerException; cur is not null; cur = cur.InnerException)
+        {
+            if (cur is System.Security.Authentication.AuthenticationException)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>判断 ETag 是否为 RFC 9110 弱验证器（W/"..."），弱 ETag 严禁用于强比较 If-Match（CQR-05）。</summary>
+    public static bool IsWeakETag(string? etag) =>
+        !string.IsNullOrWhiteSpace(etag) && etag.TrimStart().StartsWith("W/", StringComparison.OrdinalIgnoreCase);
+
+    public static string? ExtractNormalizedETag(HttpResponseMessage resp)
+    {
+        if (resp.Headers.ETag is not null && !string.IsNullOrWhiteSpace(resp.Headers.ETag.Tag))
+            return resp.Headers.ETag.ToString();
+        if (resp.Headers.TryGetValues("ETag", out var vals))
+        {
+            var raw = vals.FirstOrDefault()?.Trim();
+            if (!string.IsNullOrWhiteSpace(raw)) return raw;
+        }
+        return null;
+    }
+
     public async Task<byte[]?> ReadFileAsync(string relativePath, CancellationToken ct = default)
     {
+        var key = relativePath.TrimStart('/');
         var fileUri = ResolveUri(relativePath);
         using var resp = await SendWithRetryAsync(uri => new HttpRequestMessage(HttpMethod.Get, uri), fileUri, ct).ConfigureAwait(false);
-        if (resp.StatusCode == HttpStatusCode.NotFound) return null;
+        if (resp.StatusCode == HttpStatusCode.NotFound)
+        {
+            // 记录远端缺失哨兵，供首次条件写附带 If-None-Match: * 防双端并发首建互覆（CQR-05）
+            _observedETags[key] = MissingRemoteSentinel;
+            return null;
+        }
         if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new UnauthorizedAccessException($"WebDAV 无权限读取文件 {relativePath}。");
         if (!resp.IsSuccessStatusCode)
             throw new HttpRequestException($"WebDAV 读取文件 {relativePath} 失败：HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})");
+        var etag = ExtractNormalizedETag(resp);
+        if (!string.IsNullOrWhiteSpace(etag))
+            _observedETags[key] = etag;
+        else
+            _observedETags.TryRemove(key, out _);
         return await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task WriteFileAsync(string relativePath, byte[] data, CancellationToken ct = default)
+    public Task WriteFileAsync(string relativePath, byte[] data, CancellationToken ct = default) =>
+        WriteFileInternalAsync(relativePath, data, enforceIfMatch: false, ct);
+
+    public Task WriteFileConditionalAsync(string relativePath, byte[] data, CancellationToken ct = default) =>
+        WriteFileInternalAsync(relativePath, data, enforceIfMatch: true, ct);
+
+    private async Task WriteFileInternalAsync(string relativePath, byte[] data, bool enforceIfMatch, CancellationToken ct)
     {
+        var key = relativePath.TrimStart('/');
+        string? expectedETag = null;
+        bool requireNotExists = false;
+        if (enforceIfMatch && _observedETags.TryGetValue(key, out var observed))
+        {
+            if (string.Equals(observed, MissingRemoteSentinel, StringComparison.Ordinal))
+            {
+                requireNotExists = true;
+            }
+            else if (!IsWeakETag(observed))
+            {
+                // 仅对强 ETag 发送 If-Match，避免 RFC 9110 下弱 ETag（W/"..."）被合规 WebDAV 服务端必返 412（CQR-05）
+                expectedETag = observed;
+            }
+        }
+
         var fileUri = ResolveUri(relativePath);
         using var resp = await SendWithRetryAsync(uri =>
         {
             var req = new HttpRequestMessage(HttpMethod.Put, uri);
+            if (requireNotExists)
+                req.Headers.TryAddWithoutValidation("If-None-Match", "*");
+            else if (!string.IsNullOrWhiteSpace(expectedETag))
+                req.Headers.TryAddWithoutValidation("If-Match", expectedETag);
             var content = new ByteArrayContent(data);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
             req.Content = content;
             return req;
         }, fileUri, ct).ConfigureAwait(false);
 
+        if (resp.StatusCode == HttpStatusCode.PreconditionFailed)
+            throw new IOException($"远端同步文件 {relativePath} 在同步期间被另一设备并发修改（HTTP 412 Precondition Failed），已中止覆写以防数据丢失，请重新同步。");
         if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new UnauthorizedAccessException($"WebDAV 无权限写入文件 {relativePath}（HTTP {(int)resp.StatusCode}）。");
         if (!resp.IsSuccessStatusCode)
             throw new HttpRequestException($"WebDAV 上传文件 {relativePath} 失败：HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})");
+
+        var newETag = ExtractNormalizedETag(resp);
+        if (!string.IsNullOrWhiteSpace(newETag))
+            _observedETags[key] = newETag;
+        else
+            _observedETags.TryRemove(key, out _);
     }
 
     public async Task DeleteFileAsync(string relativePath, CancellationToken ct = default)

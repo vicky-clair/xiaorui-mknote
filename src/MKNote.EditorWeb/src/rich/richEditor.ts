@@ -16,6 +16,8 @@ import Placeholder from '@tiptap/extension-placeholder';
 import TextAlign from '@tiptap/extension-text-align';
 import { hostBridge } from '../bridge/hostBridge';
 import { computeWordCountStats } from '../utils/wordCount';
+import { escapeHtml, sanitizeHtmlForRender, sanitizeUrl } from '../utils/htmlSanitizer';
+import { DeferredNoteEmitter } from '../utils/vimHelpers';
 import type { VimStatusCallbacks } from '../markdown/markdownEditor';
 import { RichLineNumberGutter } from './richLineNumbers';
 import { RichVimEngine } from './richVimEngine';
@@ -54,13 +56,15 @@ export interface LineNumberChangeCallback {
 /**
  * 富文本编辑器控制器（基于 TipTap 2 / ProseMirror）：
  * 支持系统字体与字号局部/全局设置、待办复选框自动规范化与交互、图片左右光标辅助条、
- * 独立文档行号槽（绝对/相对行号）、表格编辑、查找替换、行级文本处理、以及完整 Vim 引擎。
+ * 固定文档视觉行号槽、表格编辑、查找替换、行级文本处理、以及完整 Vim 引擎。
  */
 export class RichTextEditorController {
   private editor: Editor | null = null;
   private noteId = '';
   private showLineNumbers = false;
-  private debounceTimer: number | null = null;
+  private readonly contentEmitter = new DeferredNoteEmitter((payload) => {
+    hostBridge.postEvent('doc.contentChanged', payload);
+  }, 240);
   private statsTimer: number | null = null;
   private suppressEmit = false;
 
@@ -103,7 +107,8 @@ export class RichTextEditorController {
           this.setLineNumbers(show, false);
           if (notifyHost) this.onLineNumberChanged?.(show, false);
         }
-      }
+      },
+      () => this.flushPendingEmit()
     );
     this.wireToolbar();
     this.wireFindReplaceBar();
@@ -296,6 +301,12 @@ export class RichTextEditorController {
   }
 
   load(noteId: string, html: string, readOnly: boolean): void {
+    // 切换笔记前同步刷出旧笔记防抖正文并取消挂起统计定时器，杜绝跨笔记覆写（CQR-01）
+    this.flushPendingEmit();
+    if (this.statsTimer !== null) {
+      window.clearTimeout(this.statsTimer);
+      this.statsTimer = null;
+    }
     this.noteId = noteId;
     this.hideImageActionBar();
     this.findBarEl.classList.add('hidden');
@@ -320,10 +331,12 @@ export class RichTextEditorController {
    */
   private normalizeTodoHtml(rawHtml: string): string {
     if (!rawHtml) return '';
-    if (!/checkbox|data-checked|aria-checked|-checked\s*:/i.test(rawHtml)) return rawHtml;
+    // 先净化外部导入/粘贴的原始 HTML，并经惰性 DOMParser 解析防止触发 <img onerror=...> 等内联事件
+    const safeHtml = sanitizeHtmlForRender(rawHtml);
+    if (!/checkbox|data-checked|aria-checked|-checked\s*:/i.test(safeHtml)) return safeHtml;
 
-    const root = document.createElement('div');
-    root.innerHTML = rawHtml;
+    const parsedDoc = new DOMParser().parseFromString(safeHtml, 'text/html');
+    const root = parsedDoc.body;
 
     const isCheckedControl = (el: Element): boolean => {
       if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'checkbox') {
@@ -491,10 +504,12 @@ export class RichTextEditorController {
 
   insertMedia(url: string, fileName: string, isImage: boolean): void {
     const ed = this.ensureEditor();
+    const safeUrl = sanitizeUrl(url, isImage);
+    if (!safeUrl) return;
     if (isImage) {
-      ed.chain().focus().setImage({ src: url, alt: fileName }).insertContent(' ').run();
+      ed.chain().focus().setImage({ src: safeUrl, alt: fileName }).insertContent(' ').run();
     } else {
-      ed.chain().focus().insertContent(`<a href="${url}" target="_blank">📎 ${this.escapeHtml(fileName)}</a> `).run();
+      ed.chain().focus().insertContent(`<a href="${escapeHtml(safeUrl)}" target="_blank">📎 ${escapeHtml(fileName)}</a> `).run();
     }
   }
 
@@ -535,7 +550,7 @@ export class RichTextEditorController {
       // 高效行级文本处理工具（排序 / 去重 / 去行尾空格 / 大小写转换）
       case 'sortLines': {
         const lines = ed.getText({ blockSeparator: '\n' }).split('\n').sort((a, b) => a.localeCompare(b, 'zh-CN'));
-        ed.commands.setContent(lines.map((l) => `<p>${this.escapeHtml(l)}</p>`).join(''), true);
+        ed.commands.setContent(lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(''), true);
         break;
       }
       case 'dedupLines': {
@@ -547,12 +562,12 @@ export class RichTextEditorController {
           seen.add(k);
           return true;
         });
-        ed.commands.setContent(lines.map((l) => `<p>${this.escapeHtml(l)}</p>`).join(''), true);
+        ed.commands.setContent(lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(''), true);
         break;
       }
       case 'trimWhitespace': {
         const lines = ed.getText({ blockSeparator: '\n' }).split('\n').map((l) => l.replace(/[ \t]+$/g, ''));
-        ed.commands.setContent(lines.map((l) => `<p>${this.escapeHtml(l)}</p>`).join(''), true);
+        ed.commands.setContent(lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(''), true);
         break;
       }
       case 'toggleCase': {
@@ -718,27 +733,60 @@ export class RichTextEditorController {
         e.preventDefault();
         const normalized = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         if (normalized.includes('\n')) {
-          const paras = normalized.split('\n').map((l) => `<p>${this.escapeHtml(l) || '<br>'}</p>`).join('');
+          const paras = normalized.split('\n').map((l) => `<p>${escapeHtml(l) || '<br>'}</p>`).join('');
           this.editor.chain().focus().insertContent(paras).run();
         } else {
-          this.editor.chain().focus().insertContent(this.escapeHtml(normalized)).run();
+          this.editor.chain().focus().insertContent(escapeHtml(normalized)).run();
         }
       }
     });
   }
 
-  private escapeHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  /** 立即同步派发尚未落盘的防抖编辑（用于切笔记、`:w`/`:wq`/`ZZ`、`Ctrl+S` 与锁屏前）。 */
+  flushPendingEmit(): void {
+    this.contentEmitter.flush();
+  }
+
+  /**
+   * 锁屏/清空态彻底清理富文本编辑器文档、查找框输入与 Vim 寄存器敏感缓存（CQR-02）。
+   */
+  clear(): void {
+    this.flushPendingEmit();
+    if (this.statsTimer !== null) {
+      window.clearTimeout(this.statsTimer);
+      this.statsTimer = null;
+    }
+    this.noteId = '';
+    this.hideImageActionBar();
+    this.findBarEl.classList.add('hidden');
+    this.findInput.value = '';
+    this.replaceInput.value = '';
+    this.findStatus.textContent = '';
+    this.vimEngine.clearSensitiveState();
+    if (this.editor) {
+      this.suppressEmit = true;
+      this.editor.commands.setContent('', false);
+      this.suppressEmit = false;
+    }
+    this.gutterEl.innerHTML = '';
+  }
+
+  /**
+   * 响应宿主 `editor.focus` 指令安全聚焦富文本编辑器（ADR-002）：
+   * 若查找替换栏、Vim 命令行或内部输入控件当前活跃，绝不抢占其焦点。
+   */
+  focus(): void {
+    if (!this.editor) return;
+    if (!this.findBarEl.classList.contains('hidden')) return;
+    const active = document.activeElement as HTMLElement | null;
+    if (active && (active.id === 'vim-cmdline-input' || active.tagName === 'INPUT' || active.tagName === 'SELECT')) {
+      return;
+    }
+    if (this.editor.view.composing) return;
+    this.editor.commands.focus();
   }
 
   private scheduleEmit(html: string, plainText: string): void {
-    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => {
-      hostBridge.postEvent('doc.contentChanged', {
-        noteId: this.noteId,
-        content: html,
-        plainText
-      });
-    }, 240);
+    this.contentEmitter.schedule(this.noteId, html, plainText);
   }
 }

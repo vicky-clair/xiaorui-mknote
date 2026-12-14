@@ -21,6 +21,12 @@ public partial class App : Application
     public static MainWindow? MainAppWindow { get; private set; }
     public static bool LaunchedViaAutoStart { get; private set; }
 
+    /// <summary>进程级共享同步互斥锁（协调自动同步、手动同步窗口与自动备份，防止三路并发竞态，CQR-08）。</summary>
+    public static SemaphoreSlim SyncLock { get; } = new(1, 1);
+
+    /// <summary>当前是否存在正在进行的手动或自动同步任务。</summary>
+    public static bool IsSyncRunning => SyncLock.CurrentCount == 0;
+
     /// <summary>获取多分辨率应用图标（AppIcon.ico）的运行时绝对路径。</summary>
     public static string? AppIconPath
     {
@@ -75,27 +81,86 @@ public partial class App : Application
             MainAppWindow?.DispatcherQueue.TryEnqueue(() => MainAppWindow.BringToFront());
         });
 
-        Vault = new SqliteVaultRepository();
-        if (VaultKeyManager.RequiresPortablePassphrase(Vault.VaultRootPath))
+        try
         {
-            var unlocked = await PromptAndUnlockPortableVaultAsync(Vault);
-            if (!unlocked)
+            Vault = new SqliteVaultRepository();
+            if (VaultKeyManager.RequiresPortablePassphrase(Vault.VaultRootPath))
+            {
+                var unlocked = await PromptAndUnlockPortableVaultAsync(Vault);
+                if (!unlocked)
+                {
+                    _instanceGuard?.Dispose();
+                    Environment.Exit(0);
+                    return;
+                }
+            }
+            else
+            {
+                await Vault.InitializeAsync();
+            }
+
+            Migration = new VaultMigrationService(Vault);
+
+            MainAppWindow = new MainWindow();
+            MainAppWindow.Closed += (_, _) => _instanceGuard?.Dispose();
+            MainAppWindow.Activate();
+        }
+        catch (Exception ex)
+        {
+            // 启动阶段加密库/密钥异常绝不可静默吞掉导致无窗口进程霸占单实例 Mutex（CQR-10）
+            LogCrash("App.OnLaunched", ex);
+            try
+            {
+                await ShowStartupFailureWindowAsync(ex);
+            }
+            catch { }
+            finally
             {
                 _instanceGuard?.Dispose();
-                Environment.Exit(0);
-                return;
+                Environment.Exit(1);
             }
         }
-        else
+    }
+
+    /// <summary>向用户展示启动初始化失败原因与恢复指引，关闭后干净退出并释放单实例互斥锁。</summary>
+    private static Task ShowStartupFailureWindowAsync(Exception ex)
+    {
+        var tcs = new TaskCompletionSource();
+        var win = new Window
         {
-            await Vault.InitializeAsync();
-        }
+            Title = "启动失败 — MKNote Next",
+            SystemBackdrop = new MicaBackdrop()
+        };
+        win.AppWindow.Resize(new SizeInt32(500, 290));
+        if (AppIconPath is not null) win.AppWindow.SetIcon(AppIconPath);
 
-        Migration = new VaultMigrationService(Vault);
+        var title = new TextBlock
+        {
+            Text = "⚠️ 本地加密知识库初始化失败",
+            FontSize = 18,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        };
+        var msg = new TextBlock
+        {
+            Text = $"{ex.Message}\n\n为保护您的历史数据，应用已停止加载，绝不会自动重置或删除现有文件。请排查密钥或从备份恢复后重新启动。",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.88
+        };
+        var closeBtn = new Button
+        {
+            Content = "关闭并退出",
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        closeBtn.Click += (_, _) => win.Close();
 
-        MainAppWindow = new MainWindow();
-        MainAppWindow.Closed += (_, _) => _instanceGuard?.Dispose();
-        MainAppWindow.Activate();
+        var root = new StackPanel { Spacing = 14, Padding = new Thickness(24) };
+        root.Children.Add(title);
+        root.Children.Add(msg);
+        root.Children.Add(closeBtn);
+        win.Content = root;
+        win.Closed += (_, _) => tcs.TrySetResult();
+        win.Activate();
+        return tcs.Task;
     }
 
     /// <summary>
@@ -167,11 +232,33 @@ public partial class App : Application
         return tcs.Task;
     }
 
+    /// <summary>
+    /// 解析本地脱敏日志目录：便携模式收口至 &lt;AppDir&gt;\Data\Logs（严禁污染宿主机 %LOCALAPPDATA%），
+    /// 标准安装模式存于 %LOCALAPPDATA%\MKNoteNext\Logs（TASK-M1-05 / ADR-007）。
+    /// </summary>
+    public static string ResolveLogDirectory()
+    {
+        try
+        {
+            if (Vault is not null && Vault.IsPortableMode)
+                return Path.Combine(Vault.VaultRootPath, "Logs");
+
+            var baseDir = AppContext.BaseDirectory;
+            var portableFlag = Path.Combine(baseDir, "portable.flag");
+            var portableData = Path.Combine(baseDir, "Data");
+            if (File.Exists(portableFlag) || Directory.Exists(portableData))
+                return Path.Combine(portableData, "Logs");
+        }
+        catch { }
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MKNoteNext", "Logs");
+    }
+
     private static void LogCrash(string source, Exception ex)
     {
         try
         {
-            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MKNoteNext", "Logs");
+            var dir = ResolveLogDirectory();
             Directory.CreateDirectory(dir);
             var logPath = Path.Combine(dir, $"crash_{DateTime.Now:yyyyMMdd}.log");
             File.AppendAllText(logPath, $"[{DateTime.Now:O}] {source}: {ex}\r\n\r\n");

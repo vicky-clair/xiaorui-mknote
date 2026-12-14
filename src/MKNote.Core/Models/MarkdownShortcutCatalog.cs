@@ -99,6 +99,118 @@ public static class ShortcutGuard
         }
         return null;
     }
+
+    /// <summary>
+    /// 解析并校验系统级全局热键字符串（如 "Ctrl+Alt+M"），输出 Win32 RegisterHotKey 所需的 (modifiers, virtualKey)。
+    /// 不复用 IsReservedAppShortcut（该表包含默认全局热键），仅拦截缺失修饰键或危险系统组合（如 Alt+F4 / Ctrl+Alt+Delete）。
+    /// </summary>
+    public static bool TryParseGlobalHotKey(string? raw, out uint modifiers, out uint virtualKey, out string? error)
+    {
+        modifiers = 0;
+        virtualKey = 0;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            error = "全局热键不能为空。";
+            return false;
+        }
+
+        var parts = raw.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string? mainKey = null;
+        foreach (var part in parts)
+        {
+            switch (part.ToUpperInvariant())
+            {
+                case "CTRL":
+                case "CONTROL":
+                    modifiers |= 0x0002; // MOD_CONTROL
+                    break;
+                case "ALT":
+                    modifiers |= 0x0001; // MOD_ALT
+                    break;
+                case "SHIFT":
+                    modifiers |= 0x0004; // MOD_SHIFT
+                    break;
+                case "WIN":
+                case "META":
+                case "SUPER":
+                    modifiers |= 0x0008; // MOD_WIN
+                    break;
+                default:
+                    if (mainKey is not null)
+                    {
+                        error = $"全局热键只能包含一个主键：{raw.Trim()}";
+                        return false;
+                    }
+                    mainKey = part.ToUpperInvariant();
+                    break;
+            }
+        }
+
+        if (modifiers == 0)
+        {
+            error = $"全局热键「{raw.Trim()}」必须至少包含一个修饰键（Ctrl / Alt / Shift / Win）。";
+            return false;
+        }
+        if (string.IsNullOrEmpty(mainKey))
+        {
+            error = $"全局热键「{raw.Trim()}」缺少主键。";
+            return false;
+        }
+
+        if (!TryMapVirtualKey(mainKey, out virtualKey))
+        {
+            error = $"不支持的全局热键主键：「{mainKey}」。";
+            return false;
+        }
+
+        // 拦截极高危系统组合键
+        if (modifiers == 0x0001 && virtualKey == 0x73) // Alt+F4
+        {
+            error = "禁止将 Alt+F4 注册为全局热键。";
+            return false;
+        }
+        if (modifiers == (0x0002 | 0x0001) && virtualKey == 0x2E) // Ctrl+Alt+Delete
+        {
+            error = "禁止将 Ctrl+Alt+Delete 注册为全局热键。";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryMapVirtualKey(string key, out uint vk)
+    {
+        vk = 0;
+        if (key.Length == 1)
+        {
+            char c = key[0];
+            if (c is >= 'A' and <= 'Z' or >= '0' and <= '9')
+            {
+                vk = c;
+                return true;
+            }
+        }
+        if (key.StartsWith('F') && int.TryParse(key[1..], out int fn) && fn is >= 1 and <= 12)
+        {
+            vk = (uint)(0x6F + fn); // VK_F1 (0x70) .. VK_F12 (0x7B)
+            return true;
+        }
+        vk = key switch
+        {
+            "SPACE" => 0x20,
+            "TAB" => 0x09,
+            "INSERT" or "INS" => 0x2D,
+            "DELETE" or "DEL" => 0x2E,
+            "HOME" => 0x24,
+            "END" => 0x23,
+            "PAGEUP" or "PGUP" => 0x21,
+            "PAGEDOWN" or "PGDN" => 0x22,
+            _ => 0u
+        };
+        return vk != 0;
+    }
 }
 
 public sealed class MarkdownShortcutItem

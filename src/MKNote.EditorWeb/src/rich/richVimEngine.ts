@@ -3,6 +3,7 @@ import { TextSelection } from '@tiptap/pm/state';
 import { hostBridge } from '../bridge/hostBridge';
 import type { VimStatusCallbacks } from '../markdown/markdownEditor';
 import { collectRichLines, getCurrentRichLineIndex, RichLineInfo } from './richLineNumbers';
+import { parseVimSetLineNumberOption } from '../utils/vimHelpers';
 
 export type RichVimMode = 'normal' | 'insert' | 'visual' | 'visual-line' | 'replace';
 
@@ -71,7 +72,7 @@ function escapeHtml(s: string): string {
  * 富文本编辑器完整 Vim 引擎（参照 Vim Cheat Sheet 全面实现）：
  * 支持 Normal / Insert / Visual / Visual-Line / Replace 五种模式、数字次数前缀、
  * 全部常用移动与文本对象、寄存器（含系统剪贴板 "+）、标记与跳转历史、宏录制回放、
- * 点命令重复、查找替换与行号跳转 (:N / :$ / :+N / :3,5d / :g/pat/d / :%s/old/new/g / :set nu/rnu / 标签页命令)。
+ * 点命令重复、查找替换与行号跳转 (:N / :$ / :+N / :3,5d / :g/pat/d / :%s/old/new/g / :set nu/nonu / 标签页命令)。
  */
 export class RichVimEngine {
   private enabled = false;
@@ -118,7 +119,8 @@ export class RichVimEngine {
     private readonly containerEl: HTMLElement,
     private readonly cmdInput: HTMLInputElement,
     private readonly vimCallbacks: VimStatusCallbacks,
-    private readonly lineNumberBridge: RichVimLineNumberBridge
+    private readonly lineNumberBridge: RichVimLineNumberBridge,
+    private readonly beforeHostSave?: () => void
   ) {
     this.wireKeydown();
     this.wireCmdLine();
@@ -154,6 +156,23 @@ export class RichVimEngine {
       this.mode = 'normal';
     }
     this.syncVisualState();
+  }
+
+  /** 锁屏/清空文档时彻底清除寄存器、搜索词与宏缓存，防止敏感明文滞留内存（CQR-02）。 */
+  clearSensitiveState(): void {
+    this.registers.clear();
+    this.marks.clear();
+    this.jumpList = [];
+    this.jumpIndex = -1;
+    this.lastJumpPos = null;
+    this.lastEditPos = null;
+    this.lastSearchQuery = '';
+    this.lastExCommand = '';
+    this.macros.clear();
+    this.macroBuffer = [];
+    this.recordingMacroReg = null;
+    this.cmdInput.value = '';
+    this.resetPendingState();
   }
 
   getMode(): RichVimMode {
@@ -506,33 +525,14 @@ export class RichVimEngine {
       return;
     }
 
-    // 5. :set 选项（行号 / 相对行号）
+    // 5. :set 选项（固定视觉行号 1, 2, 3...，:set rnu 仅提示不支持且不落盘）
     const setMatch = /^se(?:t|tlocal|tglobal)?\s+(.+)$/i.exec(cmd);
     if (setMatch) {
-      const opt = setMatch[1].trim().toLowerCase();
-      const curNu = this.lineNumberBridge.getShowLineNumbers();
-      const curRnu = this.lineNumberBridge.getRelativeLineNumbers();
-      if (opt === 'nu' || opt === 'number') {
-        this.lineNumberBridge.setLineNumbers(true, curRnu, true);
-        this.vimCallbacks.onStatusFeedback(':set number 已开启文档行号');
-      } else if (opt === 'nonu' || opt === 'nonumber') {
-        this.lineNumberBridge.setLineNumbers(false, curRnu, true);
-        this.vimCallbacks.onStatusFeedback(':set nonumber 已关闭绝对行号');
-      } else if (opt === 'nu!' || opt === 'number!') {
-        this.lineNumberBridge.setLineNumbers(!curNu, curRnu, true);
-        this.vimCallbacks.onStatusFeedback(!curNu ? ':set number 已开启文档行号' : ':set nonumber 已关闭绝对行号');
-      } else if (opt === 'rnu' || opt === 'relativenumber') {
-        this.lineNumberBridge.setLineNumbers(curNu, true, true);
-        this.vimCallbacks.onStatusFeedback(':set relativenumber 已开启相对行号');
-      } else if (opt === 'nornu' || opt === 'norelativenumber') {
-        this.lineNumberBridge.setLineNumbers(curNu, false, true);
-        this.vimCallbacks.onStatusFeedback(':set norelativenumber 已关闭相对行号');
-      } else if (opt === 'rnu!' || opt === 'relativenumber!') {
-        this.lineNumberBridge.setLineNumbers(curNu, !curRnu, true);
-        this.vimCallbacks.onStatusFeedback(!curRnu ? ':set relativenumber 已开启相对行号' : ':set norelativenumber 已关闭相对行号');
-      } else {
-        this.vimCallbacks.onStatusFeedback(`支持 :set nu / nonu / rnu / nornu`);
+      const parsed = parseVimSetLineNumberOption(setMatch[1], this.lineNumberBridge.getShowLineNumbers());
+      if (parsed.shouldPersist && typeof parsed.nextShow === 'boolean') {
+        this.lineNumberBridge.setLineNumbers(parsed.nextShow, false, true);
       }
+      this.vimCallbacks.onStatusFeedback(parsed.feedback);
       return;
     }
 
@@ -544,12 +544,14 @@ export class RichVimEngine {
     switch (name) {
       case 'w':
       case 'write':
+        this.beforeHostSave?.();
         hostBridge.postEvent('doc.forceSaveRequested');
         this.vimCallbacks.onStatusFeedback(':w 已写入并创建本地版本快照');
         break;
       case 'wq':
       case 'x':
       case 'xit':
+        this.beforeHostSave?.();
         hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
         this.vimCallbacks.onStatusFeedback(`:${name} 已保存并关闭当前标签`);
         break;
@@ -570,6 +572,7 @@ export class RichVimEngine {
       case 'wqall':
       case 'qa':
       case 'qa!':
+        this.beforeHostSave?.();
         hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseAllTabs' });
         this.vimCallbacks.onStatusFeedback(`:${name} 已保存并关闭全部标签页`);
         break;
@@ -1069,6 +1072,7 @@ export class RichVimEngine {
       this.resetPendingState();
       this.updateKeyBufferDisplay();
       if (e.key === 'Z') {
+        this.beforeHostSave?.();
         hostBridge.postEvent('vim.hostAction', { action: 'saveAndCloseTab' });
         this.vimCallbacks.onStatusFeedback('ZZ 已保存并关闭当前标签');
       } else if (e.key === 'Q') {

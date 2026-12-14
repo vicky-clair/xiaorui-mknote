@@ -119,6 +119,49 @@ public sealed class EncryptedSyncService
         public byte[] Data { get; set; } = [];
     }
 
+    /// <summary>三向同步内容裁决结果（TASK-M2-02 / GAR-11）。</summary>
+    public enum ThreeWayResolution
+    {
+        /// <summary>本地与远端内容 SHA-256 完全一致。</summary>
+        Identical,
+        /// <summary>仅本地发生变更（相对基线），应上传本地版本。</summary>
+        TakeLocal,
+        /// <summary>仅远端发生变更（相对基线），应拉取远端版本。</summary>
+        TakeRemote,
+        /// <summary>双端并发变更或无基线首次内容分歧且远端较新：先保留本地冲突副本再拉取远端。</summary>
+        ConflictTakeRemote,
+        /// <summary>双端并发变更或无基线首次内容分歧且本地较新或时间戳相等：先保留远端/本地冲突副本再上传本地（绝不静默丢改）。</summary>
+        ConflictTakeLocal
+    }
+
+    /// <summary>
+    /// 基于上次成功同步基线（last_synced_sha256）执行确定性三向冲突检测：
+    /// 彻底消除墙钟偏差、首次同步静默覆盖与相等时间戳静默丢改（GAR-11 / TASK-M2-02）。
+    /// </summary>
+    public static ThreeWayResolution EvaluateThreeWaySync(
+        string? baseSha,
+        string localSha,
+        string remoteSha,
+        DateTimeOffset localUpdatedAt,
+        DateTimeOffset remoteUpdatedAt)
+    {
+        if (string.Equals(localSha, remoteSha, StringComparison.OrdinalIgnoreCase))
+            return ThreeWayResolution.Identical;
+
+        if (!string.IsNullOrWhiteSpace(baseSha))
+        {
+            bool localChanged = !string.Equals(localSha, baseSha, StringComparison.OrdinalIgnoreCase);
+            bool remoteChanged = !string.Equals(remoteSha, baseSha, StringComparison.OrdinalIgnoreCase);
+            if (localChanged && !remoteChanged) return ThreeWayResolution.TakeLocal;
+            if (!localChanged && remoteChanged) return ThreeWayResolution.TakeRemote;
+        }
+
+        // 双端相对基线均已修改，或首次无基线同步出现同 ID 内容分歧：始终创建冲突副本，绝不静默丢弃任一端修改
+        return remoteUpdatedAt > localUpdatedAt
+            ? ThreeWayResolution.ConflictTakeRemote
+            : ThreeWayResolution.ConflictTakeLocal;
+    }
+
     public static string NormalizeSyncMode(string? mode) => mode switch
     {
         ModeMergeKeepBoth => ModeMergeKeepBoth,
@@ -135,7 +178,9 @@ public sealed class EncryptedSyncService
                 settings.RemotePath,
                 settings.Username,
                 plainPassword,
-                settings.AllowSelfSignedLanCert),
+                settings.AllowSelfSignedLanCert,
+                settings.WebDavPinnedCertSha256,
+                fp => settings.WebDavPinnedCertSha256 = fp),
             "SynologySmb" or "LocalFolder" => new FolderSyncTransport(settings.EndpointUrl),
             _ => throw new InvalidOperationException("请先选择同步方式（群晖 NAS WebDAV / 群晖 SMB / 通用 WebDAV / 本地同步目录）。")
         };
@@ -257,30 +302,33 @@ public sealed class EncryptedSyncService
                         settings.EnableE2EE,
                         e2eePassphrase,
                         sessionMasterKey);
-                    await transport.WriteFileAsync("meta/categories.mke", wrappedCats, ct).ConfigureAwait(false);
+                    await transport.WriteFileConditionalAsync("meta/categories.mke", wrappedCats, ct).ConfigureAwait(false);
                 }
             }
 
-            // 2. 同步加密图片与附件（按 SHA-256 去重 + 4 并发）
+            // 2. 同步加密图片与附件（先仅列举本地 SHA-256 哈希，再按差集逐项流式读取上传，彻底消除大附件池全量解密 OOM）
             Report("正在扫描图片与附件清单...");
-            var localBlobs = await repo.ExportAllMediaBlobsAsync(ct).ConfigureAwait(false);
-            var localBlobSet = localBlobs.Select(b => b.Sha256).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var localBlobHashes = await repo.ListMediaBlobHashesAsync(ct).ConfigureAwait(false);
+            var localBlobSet = localBlobHashes.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var remoteBlobFiles = (await transport.ListFilesAsync("blobs", ct).ConfigureAwait(false))
                 .Where(f => f.EndsWith(".mkb", StringComparison.OrdinalIgnoreCase))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             if (allowWriteRemote)
             {
-                var blobsToUpload = localBlobs
-                    .Where(b => !remoteBlobFiles.Contains($"{b.Sha256}.mkb"))
+                var hashesToUpload = localBlobHashes
+                    .Where(sha => !remoteBlobFiles.Contains($"{sha}.mkb"))
                     .ToList();
 
-                if (blobsToUpload.Count > 0)
+                if (hashesToUpload.Count > 0)
                 {
                     int done = 0;
-                    Report($"正在上传加密图片与附件 (0 / {blobsToUpload.Count})...", 0, blobsToUpload.Count, false);
-                    await RunBoundedAsync(blobsToUpload, MaxConcurrency, async item =>
+                    Report($"正在上传加密图片与附件 (0 / {hashesToUpload.Count})...", 0, hashesToUpload.Count, false);
+                    await RunBoundedAsync(hashesToUpload, MaxConcurrency, async sha =>
                     {
+                        var single = await repo.ExportSingleMediaBlobAsync(sha, ct).ConfigureAwait(false);
+                        if (single is null) return;
+                        var item = single.Value;
                         var fname = $"{item.Sha256}.mkb";
                         var payload = new RemoteBlobPayload { Sha256 = item.Sha256, MimeType = item.MimeType, Data = item.Data };
                         var enc = WrapPayload(
@@ -291,7 +339,7 @@ public sealed class EncryptedSyncService
                         await transport.WriteFileAsync($"blobs/{fname}", enc, ct).ConfigureAwait(false);
                         var cur = Interlocked.Increment(ref done);
                         Interlocked.Increment(ref upBlobs);
-                        Report($"正在上传加密图片与附件 ({cur} / {blobsToUpload.Count})...", cur, blobsToUpload.Count, false);
+                        Report($"正在上传加密图片与附件 ({cur} / {hashesToUpload.Count})...", cur, hashesToUpload.Count, false);
                     }, ct).ConfigureAwait(false);
                 }
             }
@@ -347,6 +395,10 @@ public sealed class EncryptedSyncService
 
             var manifest = new ConcurrentDictionary<string, RemoteNoteManifestEntry>(StringComparer.Ordinal);
             bool manifestDirty = false;
+            var baselines = new ConcurrentDictionary<string, string>(
+                await repo.GetSyncBaselinesAsync(ct).ConfigureAwait(false),
+                StringComparer.Ordinal);
+            bool baselinesDirty = false;
 
             var manifestBytes = await transport.ReadFileAsync("meta/manifest.mke", ct).ConfigureAwait(false);
             if (manifestBytes is not null)
@@ -486,6 +538,8 @@ public sealed class EncryptedSyncService
                         await transport.WriteFileAsync($"notes/{fname}", enc, ct).ConfigureAwait(false);
                         manifest[localNote.Id] = RemoteNoteManifestEntry.FromNote(localNote, fname);
                         manifestDirty = true;
+                        baselines[localNote.Id] = localNote.ContentSha256;
+                        baselinesDirty = true;
                         Interlocked.Increment(ref upNotes);
                         var cur = Interlocked.Increment(ref done);
                         Report($"以本地为主：正在镜像上传笔记 ({cur} / {toPush.Count})...", cur, toPush.Count, false);
@@ -507,6 +561,12 @@ public sealed class EncryptedSyncService
                         localNotes.TryGetValue(noteId, out var localNote) &&
                         cached.Matches(localNote))
                     {
+                        if (!baselines.TryGetValue(noteId, out var curBase) ||
+                            !string.Equals(curBase, localNote.ContentSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            baselines[noteId] = localNote.ContentSha256;
+                            baselinesDirty = true;
+                        }
                         skippedNotes++;
                         continue;
                     }
@@ -535,6 +595,9 @@ public sealed class EncryptedSyncService
                                 {
                                     repoLock.Release();
                                 }
+                                // 同步更新三向基线，避免后续切回双向同步时携带过期基线误判冲突（CQR-04）
+                                baselines[item.NoteId] = remotePayload.Note.ContentSha256;
+                                baselinesDirty = true;
                                 Interlocked.Increment(ref downNotes);
                             }
                         }
@@ -661,8 +724,12 @@ public sealed class EncryptedSyncService
                             continue;
                         }
 
-                        bool remoteUnchangedSinceSync = lastSync > DateTimeOffset.MinValue && entry.UpdatedAt <= lastSync;
-                        if (remoteUnchangedSinceSync && localNote.UpdatedAt > entry.UpdatedAt)
+                        // 仅当远端内容摘要严格等于上次三向基线（确认远端未改动）且本地更新时，才走快速直推；
+                        // 彻底摒弃墙钟比较，防止慢时钟设备的远端修改被静默覆盖（CQR-04）
+                        bool remoteMatchesBaseline = baselines.TryGetValue(noteId, out var baseSha)
+                            && !string.IsNullOrWhiteSpace(baseSha)
+                            && string.Equals(entry.ContentSha256, baseSha, StringComparison.OrdinalIgnoreCase);
+                        if (remoteMatchesBaseline && localNote.UpdatedAt > entry.UpdatedAt)
                         {
                             toPushDirect.Add(localNote);
                             continue;
@@ -706,6 +773,8 @@ public sealed class EncryptedSyncService
                                     }
                                     manifest[noteId] = RemoteNoteManifestEntry.FromNote(remotePayload.Note, fileName);
                                     manifestDirty = true;
+                                    baselines[noteId] = remotePayload.Note.ContentSha256;
+                                    baselinesDirty = true;
                                     Interlocked.Increment(ref downNotes);
                                 }
                                 else
@@ -718,27 +787,43 @@ public sealed class EncryptedSyncService
                                     {
                                         manifest[noteId] = remoteEntry;
                                         manifestDirty = true;
+                                        baselines[noteId] = localNote.ContentSha256;
+                                        baselinesDirty = true;
                                         Interlocked.Increment(ref skippedNotes);
                                     }
                                     else
                                     {
-                                        bool localChangedSinceSync = localNote.UpdatedAt > lastSync;
-                                        bool remoteChangedSinceSync = remotePayload.Note.UpdatedAt > lastSync;
-                                        if (!sameContent && localChangedSinceSync && remoteChangedSinceSync && lastSync > DateTimeOffset.MinValue)
+                                        baselines.TryGetValue(noteId, out var baseSha);
+                                        var resolution = EvaluateThreeWaySync(
+                                            baseSha,
+                                            localNote.ContentSha256,
+                                            remotePayload.Note.ContentSha256,
+                                            localNote.UpdatedAt,
+                                            remotePayload.Note.UpdatedAt);
+
+                                        if (resolution is ThreeWayResolution.ConflictTakeRemote or ThreeWayResolution.ConflictTakeLocal)
                                         {
                                             await repoLock.WaitAsync(ct).ConfigureAwait(false);
                                             try
                                             {
-                                                var localContent = await repo.ReadNoteContentAsync(localNote, ct: ct).ConfigureAwait(false);
-                                                var conflictTitle = $"{localNote.Title} (同步冲突副本 {DateTime.Now:yyyyMMdd-HHmm})";
+                                                // 保留被覆盖方作为冲突副本，元数据严格跟随被保留内容来源，绝不张冠李戴（CQR-04）
+                                                bool keepLocalAsConflict = resolution == ThreeWayResolution.ConflictTakeRemote;
+                                                var conflictMeta = keepLocalAsConflict ? localNote : remotePayload.Note;
+                                                var conflictContent = keepLocalAsConflict
+                                                    ? await repo.ReadNoteContentAsync(localNote, ct: ct).ConfigureAwait(false)
+                                                    : remotePayload.Content;
+                                                var conflictCategoryId = !string.IsNullOrWhiteSpace(conflictMeta.CategoryId)
+                                                    ? conflictMeta.CategoryId
+                                                    : localNote.CategoryId;
+                                                var conflictTitle = $"{conflictMeta.Title} (同步冲突副本 {DateTime.Now:yyyyMMdd-HHmm})";
                                                 await repo.CreateNoteAsync(
                                                     conflictTitle,
-                                                    localNote.DocFormat,
-                                                    localNote.CategoryId,
-                                                    localContent,
-                                                    localNote.BackgroundColor,
-                                                    localNote.BackgroundStyle,
-                                                    localNote.Tags,
+                                                    conflictMeta.DocFormat,
+                                                    conflictCategoryId,
+                                                    conflictContent,
+                                                    conflictMeta.BackgroundColor,
+                                                    conflictMeta.BackgroundStyle,
+                                                    conflictMeta.Tags,
                                                     ct: ct).ConfigureAwait(false);
                                             }
                                             finally
@@ -748,7 +833,12 @@ public sealed class EncryptedSyncService
                                             Interlocked.Increment(ref conflicts);
                                         }
 
-                                        if (remotePayload.Note.UpdatedAt > localNote.UpdatedAt)
+                                        bool pullRemote = resolution is ThreeWayResolution.TakeRemote or ThreeWayResolution.ConflictTakeRemote
+                                            || (resolution == ThreeWayResolution.Identical && remotePayload.Note.UpdatedAt > localNote.UpdatedAt);
+                                        bool pushLocal = resolution is ThreeWayResolution.TakeLocal or ThreeWayResolution.ConflictTakeLocal
+                                            || (resolution == ThreeWayResolution.Identical && localNote.UpdatedAt > remotePayload.Note.UpdatedAt);
+
+                                        if (pullRemote)
                                         {
                                             await repoLock.WaitAsync(ct).ConfigureAwait(false);
                                             try
@@ -761,9 +851,11 @@ public sealed class EncryptedSyncService
                                             }
                                             manifest[noteId] = remoteEntry;
                                             manifestDirty = true;
+                                            baselines[noteId] = remotePayload.Note.ContentSha256;
+                                            baselinesDirty = true;
                                             Interlocked.Increment(ref downNotes);
                                         }
-                                        else if (localNote.UpdatedAt > remotePayload.Note.UpdatedAt)
+                                        else if (pushLocal)
                                         {
                                             string localContent;
                                             await repoLock.WaitAsync(ct).ConfigureAwait(false);
@@ -784,12 +876,16 @@ public sealed class EncryptedSyncService
                                             await transport.WriteFileAsync($"notes/{noteId}.mke", enc, ct).ConfigureAwait(false);
                                             manifest[noteId] = RemoteNoteManifestEntry.FromNote(localNote, $"{noteId}.mke");
                                             manifestDirty = true;
+                                            baselines[noteId] = localNote.ContentSha256;
+                                            baselinesDirty = true;
                                             Interlocked.Increment(ref upNotes);
                                         }
                                         else
                                         {
                                             manifest[noteId] = remoteEntry;
                                             manifestDirty = true;
+                                            baselines[noteId] = localNote.ContentSha256;
+                                            baselinesDirty = true;
                                         }
                                     }
                                 }
@@ -829,6 +925,8 @@ public sealed class EncryptedSyncService
                         await transport.WriteFileAsync($"notes/{fname}", enc, ct).ConfigureAwait(false);
                         manifest[localNote.Id] = RemoteNoteManifestEntry.FromNote(localNote, fname);
                         manifestDirty = true;
+                        baselines[localNote.Id] = localNote.ContentSha256;
+                        baselinesDirty = true;
 
                         var cur = Interlocked.Increment(ref done);
                         Interlocked.Increment(ref upNotes);
@@ -837,13 +935,14 @@ public sealed class EncryptedSyncService
                 }
             }
 
-            // 4. 回写加密墓碑清单与增量索引清单（仅在允许写远端的模式）
+            // 4. 先以条件写（If-Match / If-None-Match）回写远端墓碑与清单，全部成功后再提交本地三向基线，
+            // 防止遇 HTTP 412 中止时本地基线提前推进导致后续误判（CQR-05）
             if (allowWriteRemote && mode != ModeMergeKeepBoth && (tombstonesDirty || (mergedTombstones.Count > 0 && tombBytes is null)))
             {
                 await repo.UpsertNoteTombstonesAsync(mergedTombstones, ct).ConfigureAwait(false);
                 var tombJsonBytes = JsonSerializer.SerializeToUtf8Bytes(mergedTombstones);
                 var wrappedTombs = WrapPayload(tombJsonBytes, settings.EnableE2EE, e2eePassphrase, sessionMasterKey);
-                await transport.WriteFileAsync("meta/tombstones.mke", wrappedTombs, ct).ConfigureAwait(false);
+                await transport.WriteFileConditionalAsync("meta/tombstones.mke", wrappedTombs, ct).ConfigureAwait(false);
             }
 
             if (allowWriteRemote && manifestDirty)
@@ -852,7 +951,14 @@ public sealed class EncryptedSyncService
                 var manifestJsonBytes = JsonSerializer.SerializeToUtf8Bytes(
                     new Dictionary<string, RemoteNoteManifestEntry>(manifest, StringComparer.Ordinal));
                 var wrappedManifest = WrapPayload(manifestJsonBytes, settings.EnableE2EE, e2eePassphrase, sessionMasterKey);
-                await transport.WriteFileAsync("meta/manifest.mke", wrappedManifest, ct).ConfigureAwait(false);
+                await transport.WriteFileConditionalAsync("meta/manifest.mke", wrappedManifest, ct).ConfigureAwait(false);
+            }
+
+            if (baselinesDirty)
+            {
+                await repo.UpsertSyncBaselinesAsync(
+                    new Dictionary<string, string>(baselines, StringComparer.Ordinal),
+                    ct).ConfigureAwait(false);
             }
 
             sw.Stop();
@@ -895,8 +1001,10 @@ public sealed class EncryptedSyncService
             var meta = JsonSerializer.Deserialize<SyncKdfMetadata>(rawKdf);
             if (meta is not null && !string.IsNullOrWhiteSpace(meta.SaltBase64))
             {
+                if (meta.Iterations < Pbkdf2Iterations)
+                    throw new CryptographicException($"远端 KDF 迭代次数（{meta.Iterations}）低于安全下限（{Pbkdf2Iterations}），已拒绝潜在降级攻击。");
                 salt = Convert.FromBase64String(meta.SaltBase64);
-                iterations = Math.Clamp(meta.Iterations, 100_000, 1_000_000);
+                iterations = Math.Clamp(meta.Iterations, Pbkdf2Iterations, 1_000_000);
             }
         }
 
@@ -911,7 +1019,22 @@ public sealed class EncryptedSyncService
                 Iterations = Pbkdf2Iterations,
                 SaltBase64 = Convert.ToBase64String(salt)
             };
-            await transport.WriteFileAsync("meta/kdf.json", JsonSerializer.SerializeToUtf8Bytes(meta), ct).ConfigureAwait(false);
+            try
+            {
+                // 首次写入使用条件写（If-None-Match: *），若另一设备并发抢先初始化触发 412 则重读远端胜出盐值（CQR-05）
+                await transport.WriteFileConditionalAsync("meta/kdf.json", JsonSerializer.SerializeToUtf8Bytes(meta), ct).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                var retryRaw = await transport.ReadFileAsync("meta/kdf.json", ct).ConfigureAwait(false);
+                if (retryRaw is null) throw;
+                var winningMeta = JsonSerializer.Deserialize<SyncKdfMetadata>(retryRaw)
+                    ?? throw new CryptographicException("远端 KDF 元数据损坏，无法解析同步密钥参数。");
+                if (winningMeta.Iterations < Pbkdf2Iterations)
+                    throw new CryptographicException($"远端 KDF 迭代次数（{winningMeta.Iterations}）低于安全下限（{Pbkdf2Iterations}），已拒绝潜在降级攻击。");
+                salt = Convert.FromBase64String(winningMeta.SaltBase64);
+                iterations = Math.Clamp(winningMeta.Iterations, Pbkdf2Iterations, 1_000_000);
+            }
         }
 
         return Rfc2898DeriveBytes.Pbkdf2(passphrase, salt, iterations, HashAlgorithmName.SHA512, 32);
@@ -924,27 +1047,17 @@ public sealed class EncryptedSyncService
         CancellationToken ct)
     {
         if (items.Count == 0) return;
-        using var sem = new SemaphoreSlim(Math.Max(1, maxConcurrency));
-        var tasks = new List<Task>(items.Count);
-
-        foreach (var item in items)
+        // 采用内置 Parallel.ForEachAsync 替代手动 SemaphoreSlim + Task.Run，消除取消时提前释放信号量引发的 ObjectDisposedException（CQR-06）
+        var options = new ParallelOptions
         {
-            await sem.WaitAsync(ct).ConfigureAwait(false);
-            tasks.Add(Task.Run(async () =>
-            {
-                try
-                {
-                    ct.ThrowIfCancellationRequested();
-                    await worker(item).ConfigureAwait(false);
-                }
-                finally
-                {
-                    sem.Release();
-                }
-            }, ct));
-        }
-
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            MaxDegreeOfParallelism = Math.Max(1, maxConcurrency),
+            CancellationToken = ct
+        };
+        await Parallel.ForEachAsync(items, options, async (item, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            await worker(item).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
     public static byte[] WrapPayload(
@@ -968,7 +1081,8 @@ public sealed class EncryptedSyncService
 
         if (!sessionMasterKey.IsEmpty)
         {
-            key = HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionMasterKey.ToArray(), 32, salt, HkdfInfoV2);
+            key = new byte[32];
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionMasterKey, key, salt, HkdfInfoV2);
             magic = E2eeV2Magic;
         }
         else
@@ -1007,7 +1121,11 @@ public sealed class EncryptedSyncService
         ReadOnlySpan<byte> sessionMasterKey = default)
     {
         if (blob.Length >= 4 && blob[..4].SequenceEqual(PlainMagic))
+        {
+            if (expectE2ee)
+                throw new CryptographicException("当前已启用端到端加密 (E2EE)，已拒绝远端明文同步封包 (MKSP) 降级。");
             return blob[4..].ToArray();
+        }
 
         if (blob.Length < 48)
             throw new CryptographicException("远端同步文件格式无效或已损坏。");
@@ -1032,7 +1150,8 @@ public sealed class EncryptedSyncService
         {
             if (sessionMasterKey.IsEmpty)
                 throw new CryptographicException("缺少会话主密钥，无法解密 v2 端到端加密数据。");
-            key = HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionMasterKey.ToArray(), 32, salt.ToArray(), HkdfInfoV2);
+            key = new byte[32];
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, sessionMasterKey, key, salt, HkdfInfoV2);
         }
         else
         {

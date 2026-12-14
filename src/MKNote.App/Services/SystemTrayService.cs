@@ -151,21 +151,37 @@ public sealed class SystemTrayService : IDisposable
         Shell_NotifyIconW(NIM_ADD, ref nid);
     }
 
+    private const uint WM_NCDESTROY = 0x0082;
+
     private nint SubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)
     {
-        if (uMsg == WM_TRAYICON)
+        try
         {
-            var mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
-            if (mouseMsg is WM_LBUTTONUP or WM_LBUTTONDBLCLK)
+            if (uMsg == WM_NCDESTROY)
             {
-                ToggleShowHideRequested?.Invoke();
-                return 0;
+                // 窗体销毁前幂等反注册子类化，与 GlobalHotKeyService 守卫对齐（CQR-18）
+                Dispose();
+                return DefSubclassProc(hWnd, uMsg, wParam, lParam);
             }
-            if (mouseMsg == WM_RBUTTONUP)
+
+            if (uMsg == WM_TRAYICON)
             {
-                ShowContextMenu();
-                return 0;
+                var mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
+                if (mouseMsg is WM_LBUTTONUP or WM_LBUTTONDBLCLK)
+                {
+                    ToggleShowHideRequested?.Invoke();
+                    return 0;
+                }
+                if (mouseMsg == WM_RBUTTONUP)
+                {
+                    ShowContextMenu();
+                    return 0;
+                }
             }
+        }
+        catch
+        {
+            // 严禁托管异常穿透 comctl32.dll 原生窗口消息栈帧
         }
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
     }

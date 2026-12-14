@@ -118,16 +118,16 @@ function applyEditorFontSettings(primaryFont?: string, fontSize?: number, notify
   }
 }
 
-function applyLineNumberSettings(show: boolean, relative: boolean, notifyHost = false): void {
+function applyLineNumberSettings(show: boolean, _relative: boolean, notifyHost = false): void {
   showLineNumbers = !!show;
-  vimConfig = { ...vimConfig, relativeLineNumbers: !!relative };
-  mdCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
-  richCtrl.setLineNumbers(showLineNumbers, vimConfig.relativeLineNumbers);
+  // 全系统固定静态视觉行号 1, 2, 3...，relativeLineNumbers 恒为 false（ADR-005）
+  vimConfig = { ...vimConfig, relativeLineNumbers: false };
+  mdCtrl.setLineNumbers(showLineNumbers, false);
+  richCtrl.setLineNumbers(showLineNumbers, false);
 
   if (notifyHost) {
     hostBridge.postEvent('editor.lineNumberSettingsChanged', {
-      showLineNumbers,
-      relativeLineNumbers: vimConfig.relativeLineNumbers
+      showLineNumbers
     });
   }
 }
@@ -280,6 +280,11 @@ hostBridge.onMessage((msg) => {
   const p = msg.payload || {};
   switch (msg.method) {
     case 'editor.clear':
+      // 锁屏/清空前先刷出末次编辑并彻底清空双内核 DOM、打印头与寄存器，防止明文滞留（CQR-01/CQR-02）
+      mdCtrl.clear();
+      richCtrl.clear();
+      if (printDocTitle) printDocTitle.textContent = '';
+      if (printDocMeta) printDocMeta.textContent = '';
       showSurface('empty');
       break;
 
@@ -335,7 +340,7 @@ hostBridge.onMessage((msg) => {
       applyVimConfig({
         enabled: !!p.enabled,
         jkEscape: p.jkEscape ?? true,
-        relativeLineNumbers: !!p.relativeLineNumbers,
+        relativeLineNumbers: false,
         customMappings: Array.isArray(p.customMappings) ? p.customMappings : []
       });
       break;
@@ -343,7 +348,7 @@ hostBridge.onMessage((msg) => {
     case 'editor.setLineNumbers':
       applyLineNumberSettings(
         typeof p.showLineNumbers === 'boolean' ? p.showLineNumbers : showLineNumbers,
-        typeof p.relativeLineNumbers === 'boolean' ? p.relativeLineNumbers : vimConfig.relativeLineNumbers,
+        false,
         false
       );
       break;
@@ -410,6 +415,11 @@ hostBridge.onMessage((msg) => {
       if (Array.isArray(p.titles)) mdCtrl.setKnownNoteTitles(p.titles);
       break;
 
+    case 'editor.focus':
+      if (currentFormat === 'markdown') mdCtrl.focus();
+      else if (currentFormat === 'rich_html') richCtrl.focus();
+      break;
+
     case 'graph.loadData':
       showSurface('graph');
       applyBackground(p.bgHex, 'solid', p.isLightBg ?? true);
@@ -433,6 +443,8 @@ window.addEventListener('keydown', (e) => {
     mdCtrl.setViewMode(currentMdMode);
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault();
+    if (currentFormat === 'markdown') mdCtrl.flushPendingEmit();
+    else if (currentFormat === 'rich_html') richCtrl.flushPendingEmit();
     hostBridge.postEvent('doc.forceSaveRequested');
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h' && currentFormat === 'rich_html') {
     e.preventDefault();

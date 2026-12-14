@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 using MKNote.App.Services;
@@ -72,16 +74,30 @@ public sealed partial class MainWindow : Window
     private DispatcherTimer? _idleLockTimer;
     private DispatcherTimer? _autoSyncTimer;
     private SystemTrayService? _trayService;
+    private GlobalHotKeyService? _hotKeyService;
+    private CancellationTokenSource? _autoBackupCts;
+    private readonly SemaphoreSlim _autoBackupLock = new(1, 1);
+    private int _activeMigrationCount;
     private bool _forceExit;
     private bool _isHiddenToTray;
-    private bool _syncRunning;
     private bool _isGraphOpen;
     private bool _isMultiSelectMode;
     private bool _suppressSelectionChanged;
+    private CancellationTokenSource? _searchDebounceCts;
+
+    private bool IsAppLocked => AppLockOverlay.Visibility == Visibility.Visible;
     private readonly Dictionary<string, string> _unlockedSessionPasswords = [];
     private readonly List<NoteItem> _openTabs = [];
     private TaskCompletionSource<bool>? _printReadyTcs;
+    private CancellationTokenSource? _focusRestoreCts;
     private WordCountStats _lastWordStats = new(0, 0, 0, 0, 0, 0, 0);
+
+    // 剪贴板粘贴媒体单文件体积上限（25 MB）与安全图片 MIME 白名单（阻断 text/html、image/svg+xml 脚本化注入）
+    private const int MaxPastedAssetBytes = 25 * 1024 * 1024;
+    private static readonly HashSet<string> AllowedPastedAssetMimeTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/avif"
+    };
 
     public MainWindow()
     {
@@ -94,24 +110,140 @@ public sealed partial class MainWindow : Window
         BuildTemplatesMenu();
 
         InitSystemTray();
+        InitGlobalHotKeys();
         AppWindow.Closing += AppWindow_Closing;
+        AppWindow.Changed += AppWindow_Changed;
+        Activated += MainWindow_Activated;
 
         Closed += (_, _) =>
         {
+            _focusRestoreCts?.Cancel();
+            _focusRestoreCts?.Dispose();
+            _focusRestoreCts = null;
+            _searchDebounceCts?.Cancel();
+            _searchDebounceCts?.Dispose();
+            _searchDebounceCts = null;
+            _autoBackupCts?.Cancel();
+            _autoBackupCts?.Dispose();
+            _autoBackupCts = null;
             _idleLockTimer?.Stop();
             _autoSyncTimer?.Stop();
+            _hotKeyService?.Dispose();
             _trayService?.Dispose();
         };
         ShellRoot.Loaded += MainWindow_Loaded;
     }
 
-    public void BringToFront()
+    public void BringToFront(bool restoreEditorFocus = true)
     {
         _isHiddenToTray = false;
+        if (AppWindow.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
+        {
+            presenter.Restore();
+        }
         AppWindow.Show();
         var hwnd = WindowNative.GetWindowHandle(this);
+        if (Win32Helper.IsIconic(hwnd))
+        {
+            Win32Helper.ShowWindow(hwnd, Win32Helper.SW_RESTORE);
+        }
         Win32Helper.SetForegroundWindow(hwnd);
         Activate();
+        if (restoreEditorFocus)
+            ScheduleRestoreEditorFocus("bring_to_front");
+        else
+            _focusRestoreCts?.Cancel();
+    }
+
+    /// <summary>
+    /// 处理主窗口最小化状态切换（ADR-006 / TASK-M1-02）：
+    /// 无论 MinimizeToTray 是否开启，只要开启 LockOnMinimize 即锁屏；开启 MinimizeToTray 时进一步隐藏至系统托盘。
+    /// </summary>
+    private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (!args.DidPresenterChange || !_windowLoaded || _forceExit) return;
+        if (AppWindow.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
+        {
+            if (_settings.EnableAppLock && _settings.LockOnMinimize && !string.IsNullOrEmpty(_settings.AppLockPasswordHash) && !IsAppLocked)
+            {
+                ShowAppLockOverlay();
+            }
+            if (_settings.MinimizeToTray && !_isHiddenToTray)
+            {
+                HideToTray();
+            }
+        }
+    }
+
+    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+    {
+        if (_windowLoaded && args.WindowActivationState != WindowActivationState.Deactivated)
+        {
+            ScheduleRestoreEditorFocus("window_activated");
+        }
+    }
+
+    /// <summary>
+    /// 统一事件驱动焦点协调器（ADR-002）：防抖恢复 WinUI 3 ↔ WebView2 焦点以保障中文 IME/TSF 上下文不失活，
+    /// 同时严格守卫锁屏、遮罩、弹窗/浮层及原生输入框，绝不误抢用户主动点击的搜索框或密码框焦点。
+    /// </summary>
+    private void ScheduleRestoreEditorFocus(string reason)
+    {
+        _focusRestoreCts?.Cancel();
+        _focusRestoreCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _focusRestoreCts = cts;
+        _ = RestoreEditorFocusIfSafeAsync(reason, cts.Token);
+    }
+
+    private async Task RestoreEditorFocusIfSafeAsync(string reason, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(100, ct);
+            if (ct.IsCancellationRequested) return;
+            if (!_editorReady || _isGraphOpen) return;
+            if (AppLockOverlay.Visibility == Visibility.Visible ||
+                EmptyStateGate.Visibility == Visibility.Visible ||
+                TrashBlockedGate.Visibility == Visibility.Visible ||
+                NoteLockGate.Visibility == Visibility.Visible ||
+                EditorWebView.Visibility != Visibility.Visible)
+            {
+                return;
+            }
+
+            if (ShellRoot.XamlRoot is null) return;
+            if (VisualTreeHelper.GetOpenPopupsForXamlRoot(ShellRoot.XamlRoot).Count > 0) return;
+
+            var focused = FocusManager.GetFocusedElement(ShellRoot.XamlRoot);
+            if (focused is TextBox or PasswordBox or AutoSuggestBox or NumberBox)
+                return;
+
+            EditorWebView.Focus(FocusState.Programmatic);
+            SendToEditor("editor.focus", new { reason });
+        }
+        catch (OperationCanceledException)
+        {
+            // 防抖取消属预期行为
+        }
+        catch
+        {
+            // 焦点恢复失败不得中断主工作流
+        }
+    }
+
+    private static bool IsProcessElevated()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void HideToTray()
@@ -138,15 +270,22 @@ public sealed partial class MainWindow : Window
         _trayService.NewMarkdownRequested += () => DispatcherQueue.TryEnqueue(async () =>
         {
             BringToFront();
+            if (IsAppLocked) return;
             await CreateNoteInteractiveAsync(DocumentFormat.Markdown);
         });
         _trayService.NewRichRequested += () => DispatcherQueue.TryEnqueue(async () =>
         {
             BringToFront();
+            if (IsAppLocked) return;
             await CreateNoteInteractiveAsync(DocumentFormat.RichHtml);
         });
         _trayService.CaptureScreenRequested += () => DispatcherQueue.TryEnqueue(async () =>
         {
+            if (IsAppLocked)
+            {
+                BringToFront();
+                return;
+            }
             await CaptureScreenCoreAsync();
         });
         _trayService.LockRequested += () => DispatcherQueue.TryEnqueue(() =>
@@ -156,6 +295,114 @@ public sealed partial class MainWindow : Window
                 ShowAppLockOverlay();
         });
         _trayService.ExitRequested += () => DispatcherQueue.TryEnqueue(ForceExit);
+    }
+
+    private void InitGlobalHotKeys()
+    {
+        var hwnd = WindowNative.GetWindowHandle(this);
+        _hotKeyService = new GlobalHotKeyService(hwnd);
+        _hotKeyService.ShowHideRequested += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            var curHwnd = WindowNative.GetWindowHandle(this);
+            if (_isHiddenToTray || !AppWindow.IsVisible || Win32Helper.IsIconic(curHwnd) || Win32Helper.GetForegroundWindow() != curHwnd)
+                BringToFront();
+            else
+                HideToTray();
+        });
+        _hotKeyService.NewNoteRequested += () => DispatcherQueue.TryEnqueue(async () =>
+        {
+            BringToFront();
+            if (IsAppLocked) return;
+            await CreateNoteInteractiveAsync(_settings.DefaultNewNoteFormat);
+        });
+        _hotKeyService.SearchRequested += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            BringToFront(restoreEditorFocus: false);
+            if (IsAppLocked) return;
+            _focusRestoreCts?.Cancel();
+            SearchBox.Focus(FocusState.Programmatic);
+        });
+    }
+
+    private void ApplyGlobalHotKeys()
+    {
+        if (_hotKeyService is null) return;
+        var warnings = _hotKeyService.ApplySettings(_settings.HotKeyShowHide, _settings.HotKeyNewNote, _settings.HotKeySearch);
+        if (warnings.Count > 0)
+        {
+            StatusLeftText.Text = "⚠️ 全局热键提示：" + string.Join("；", warnings);
+        }
+    }
+
+    /// <summary>
+    /// 启动进程内定时自动加密备份调度器（ADR-004 / TASK-M1-03）：
+    /// 延迟 2 分钟冷启动检查，之后每 15 分钟轮询；仅在启用自动备份、非同步中且非导入迁移中时执行，
+    /// 允许锁屏挂机态继续备份以防长期离席饿死，先写验包后按严格命名正则轮转保留最新份数。
+    /// </summary>
+    private void StartAutoBackupScheduler()
+    {
+        _autoBackupCts?.Cancel();
+        _autoBackupCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _autoBackupCts = cts;
+        _ = RunAutoBackupLoopAsync(cts.Token);
+    }
+
+    private async Task RunAutoBackupLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromMinutes(2), ct);
+            await TryRunAutoBackupOnceAsync(ct);
+
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(15));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                await TryRunAutoBackupOnceAsync(ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 窗口关闭正常退出
+        }
+    }
+
+    private async Task TryRunAutoBackupOnceAsync(CancellationToken ct)
+    {
+        if (!_settings.EnableAutoBackup) return;
+        if (App.IsSyncRunning || Volatile.Read(ref _activeMigrationCount) > 0) return;
+
+        var intervalHours = Math.Clamp(_settings.AutoBackupIntervalHours, 1, 720);
+        var backupDir = _settings.CustomBackupDir;
+        // 磁盘枚举放到后台线程执行，杜绝每 15 分钟在 UI 线程同步扫盘卡顿界面（CQR-22）
+        var lastUtc = await Task.Run(() => App.Vault.GetLatestAutoBackupUtc(backupDir), ct);
+        if (lastUtc.HasValue && (DateTimeOffset.UtcNow - lastUtc.Value) < TimeSpan.FromHours(intervalHours))
+            return;
+
+        if (!await _autoBackupLock.WaitAsync(0, ct)) return;
+        try
+        {
+            if (!_settings.EnableAutoBackup || App.IsSyncRunning || Volatile.Read(ref _activeMigrationCount) > 0)
+                return;
+            var maxCount = Math.Clamp(_settings.MaxBackupCount, 1, 100);
+            var created = await App.Vault.CreateAutoBackupAsync(_settings.CustomBackupDir, maxCount, ct);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                StatusLeftText.Text = $"✓ 自动加密备份完成：{Path.GetFileName(created)}";
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                StatusLeftText.Text = $"⚠️ 自动备份失败：{ex.Message}";
+            });
+        }
+        finally
+        {
+            _autoBackupLock.Release();
+        }
     }
 
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
@@ -172,6 +419,8 @@ public sealed partial class MainWindow : Window
     private void ForceExit()
     {
         _forceExit = true;
+        _autoBackupCts?.Cancel();
+        _hotKeyService?.Dispose();
         _trayService?.Dispose();
         Close();
     }
@@ -179,7 +428,8 @@ public sealed partial class MainWindow : Window
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
         _settings = await App.Vault.LoadSettingsAsync();
-        _settings.AutoStartWithWindows = AutoStartService.IsEnabled();
+        // 便携模式启动同样绝不读取宿主机开机自启注册表，防止宿主机状态写入便携库（DRF-G2）
+        _settings.AutoStartWithWindows = !App.Vault.IsPortableMode && AutoStartService.IsEnabled();
         Strings.CurrentLanguage = string.IsNullOrWhiteSpace(_settings.Language) ? "zh-CN" : _settings.Language;
 
         ApplyAppTheme(_settings.ThemeMode);
@@ -197,9 +447,10 @@ public sealed partial class MainWindow : Window
 
         // 启动时执行加密防崩溃恢复检查：自动找回异常退出前尚未落盘的编辑草稿
         var recovered = await App.Vault.RecoverPendingDirtyNotesAsync();
-        StatusLeftText.Text = recovered.Count > 0
+        var elevatedSuffix = IsProcessElevated() ? " · ⚠️ 管理员模式运行（可能因 UIPI 影响第三方中文输入法）" : "";
+        StatusLeftText.Text = (recovered.Count > 0
             ? $"🛡️ {Strings.T("status_recovered")} ({recovered.Count})"
-            : $"{Strings.T("status_encrypted")} · {App.Vault.VaultRootPath}";
+            : $"{Strings.T("status_encrypted")} · {App.Vault.VaultRootPath}") + elevatedSuffix;
 
         if (_settings.EnableAppLock && !string.IsNullOrEmpty(_settings.AppLockPasswordHash))
         {
@@ -208,6 +459,8 @@ public sealed partial class MainWindow : Window
 
         StartIdleLockMonitor();
         ConfigureAutoSyncTimer();
+        ApplyGlobalHotKeys();
+        StartAutoBackupScheduler();
         await InitWebViewAsync();
         _windowLoaded = true;
         await RefreshAllListsAsync();
@@ -436,6 +689,7 @@ public sealed partial class MainWindow : Window
         {
             if (args.PermissionKind == CoreWebView2PermissionKind.ClipboardRead &&
                 Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&
+                uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
                 uri.Host.Equals("appassets.mknote.local", StringComparison.OrdinalIgnoreCase))
             {
                 args.State = CoreWebView2PermissionState.Allow;
@@ -448,41 +702,73 @@ public sealed partial class MainWindow : Window
         core.NewWindowRequested += (s, args) =>
         {
             args.Handled = true;
-            if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https"))
+            // 仅放行用户主动点击触发的外部链接跳转，阻断脚本静默 window.open() 绕过离线沙箱外泄数据（ADR-007）
+            if (args.IsUserInitiated &&
+                Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&
+                (uri.Scheme == "http" || uri.Scheme == "https"))
+            {
                 Process.Start(new ProcessStartInfo(uri.ToString()) { UseShellExecute = true });
+            }
         };
 
         core.Navigate("https://appassets.mknote.local/index.html");
     }
 
-    private void OnWebResourceRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
+    private async void OnWebResourceRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
         if (!Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out var uri)) return;
 
-        if (uri.Host.Equals("vault.mknote.local", StringComparison.OrdinalIgnoreCase) &&
+        bool isHttps = uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase);
+
+        // 严格限定仅 https://vault.mknote.local/attachments/* 可读取加密附件，且锁屏态拒绝返回 403（CQR-03 / CQR-16）
+        if (isHttps &&
+            uri.Host.Equals("vault.mknote.local", StringComparison.OrdinalIgnoreCase) &&
             uri.AbsolutePath.StartsWith("/attachments/", StringComparison.OrdinalIgnoreCase))
         {
-            var key = Uri.UnescapeDataString(uri.AbsolutePath["/attachments/".Length..]);
-            var media = App.Vault.ReadAttachmentBytesAsync(key).GetAwaiter().GetResult();
-            if (media is not null)
+            if (IsAppLocked)
             {
-                var mem = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-                using (var writer = new Windows.Storage.Streams.DataWriter(mem))
-                {
-                    writer.WriteBytes(media.Value.Data);
-                    writer.StoreAsync().AsTask().GetAwaiter().GetResult();
-                    writer.DetachStream();
-                }
-                mem.Seek(0);
-                args.Response = sender.Environment.CreateWebResourceResponse(mem, 200, "OK", $"Content-Type: {media.Value.MimeType}");
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 403, "Locked", "");
                 return;
             }
-            args.Response = sender.Environment.CreateWebResourceResponse(null, 404, "Not Found", "");
+
+            // 采用 WebView2 Deferral 转为纯异步读取，彻底消除 UI 线程 .GetAwaiter().GetResult() 死锁风险（CQR-16）
+            using var deferral = args.GetDeferral();
+            Windows.Storage.Streams.InMemoryRandomAccessStream? mem = null;
+            try
+            {
+                var key = Uri.UnescapeDataString(uri.AbsolutePath["/attachments/".Length..]);
+                var media = await App.Vault.ReadAttachmentBytesAsync(key);
+                if (media is not null)
+                {
+                    mem = new Windows.Storage.Streams.InMemoryRandomAccessStream();
+                    using (var writer = new Windows.Storage.Streams.DataWriter(mem))
+                    {
+                        writer.WriteBytes(media.Value.Data);
+                        await writer.StoreAsync();
+                        writer.DetachStream();
+                    }
+                    mem.Seek(0);
+                    var safeMime = (media.Value.MimeType ?? "application/octet-stream").Replace("\r", "").Replace("\n", "").Trim();
+                    var headers = $"Content-Type: {safeMime}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox";
+                    args.Response = sender.Environment.CreateWebResourceResponse(mem, 200, "OK", headers);
+                    mem = null; // 响应对象接管流生命周期
+                    return;
+                }
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 404, "Not Found", "");
+            }
+            catch
+            {
+                mem?.Dispose();
+                args.Response = sender.Environment.CreateWebResourceResponse(null, 500, "Internal Error", "");
+            }
             return;
         }
 
-        if (!uri.Host.EndsWith(".mknote.local", StringComparison.OrdinalIgnoreCase) &&
-            uri.Scheme is "http" or "https")
+        // 精确两域名白名单（仅放行 https://appassets.mknote.local 与 https://vault.mknote.local），其余 http/https 全部 403 拦截（CQR-16）
+        bool isAllowedVirtualOrigin = isHttps &&
+            (uri.Host.Equals("appassets.mknote.local", StringComparison.OrdinalIgnoreCase) ||
+             uri.Host.Equals("vault.mknote.local", StringComparison.OrdinalIgnoreCase));
+        if (!isAllowedVirtualOrigin && uri.Scheme is "http" or "https")
         {
             args.Response = sender.Environment.CreateWebResourceResponse(null, 403, "Offline Blocked", "");
         }
@@ -533,10 +819,10 @@ public sealed partial class MainWindow : Window
                     {
                         if (payload.TryGetProperty("showLineNumbers", out var slnProp) && slnProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
                             _settings.ShowLineNumbers = slnProp.GetBoolean();
-                        if (payload.TryGetProperty("relativeLineNumbers", out var rlnProp) && rlnProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                            _settings.VimRelativeLineNumbers = rlnProp.GetBoolean();
+                        // 全系统固定静态视觉行号 1, 2, 3...，恒保持 VimRelativeLineNumbers = false（ADR-005）
+                        _settings.VimRelativeLineNumbers = false;
                         await App.Vault.SaveSettingsAsync(_settings);
-                        StatusLeftText.Text = $"✓ 行号设置已保存（行号：{(_settings.ShowLineNumbers ? "开" : "关")} · 相对行号：{(_settings.VimRelativeLineNumbers ? "开" : "关")}）";
+                        StatusLeftText.Text = $"✓ 行号设置已保存（固定行号：{(_settings.ShowLineNumbers ? "开" : "关")}）";
                     }
                     break;
 
@@ -546,22 +832,41 @@ public sealed partial class MainWindow : Window
                     break;
 
                 case "doc.contentChanged":
-                    if (_currentNote is not null && !_currentNote.IsDeleted && hasPayload)
+                    if (hasPayload)
                     {
                         var noteId = payload.GetProperty("noteId").GetString();
-                        if (noteId != _currentNote.Id) break;
+                        if (string.IsNullOrWhiteSpace(noteId)) break;
                         var content = payload.GetProperty("content").GetString() ?? "";
 
-                        // 1. 先立即写入加密防崩溃预写日志，防止异常闪退丢失内容
-                        if (!_currentNote.IsEncrypted)
+                        if (_currentNote is not null && !_currentNote.IsDeleted && noteId == _currentNote.Id)
                         {
-                            await App.Vault.SaveCrashRecoveryEntryAsync(_currentNote.Id, _currentNote.Title, _currentNote.DocFormat, content);
+                            // 1. 先立即写入加密防崩溃预写日志，防止异常闪退丢失内容
+                            if (!_currentNote.IsEncrypted)
+                            {
+                                await App.Vault.SaveCrashRecoveryEntryAsync(_currentNote.Id, _currentNote.Title, _currentNote.DocFormat, content);
+                            }
+                            // 2. 经单笔记异步锁串行提交至 SQLCipher 加密数据库，落盘后自动清理恢复日志
+                            await App.Vault.SaveNoteContentAsync(_currentNote, content, _currentUnlockPassword, createRevision: false);
+                            StatusLeftText.Text = $"{Strings.T("status_saved")} · {DateTime.Now:HH:mm:ss}";
+                            RenderNoteTagChips(_currentNote);
+                            await RefreshInspectorAsync(_currentNote, content);
                         }
-                        // 2. 经单笔记异步锁串行提交至 SQLCipher 加密数据库，落盘后自动清理恢复日志
-                        await App.Vault.SaveNoteContentAsync(_currentNote, content, _currentUnlockPassword, createRevision: false);
-                        StatusLeftText.Text = $"{Strings.T("status_saved")} · {DateTime.Now:HH:mm:ss}";
-                        RenderNoteTagChips(_currentNote);
-                        await RefreshInspectorAsync(_currentNote, content);
+                        else
+                        {
+                            // 快速切换笔记/锁屏前刷出的原笔记末次防抖保存（CQR-01）：严格按原 noteId 落盘，绝不覆写当前焦点笔记也不丢失末次编辑
+                            var targetNote = await App.Vault.GetNoteByIdAsync(noteId);
+                            if (targetNote is not null && !targetNote.IsDeleted)
+                            {
+                                string? unlockPwd = null;
+                                if (targetNote.IsEncrypted && !_unlockedSessionPasswords.TryGetValue(targetNote.Id, out unlockPwd))
+                                    break;
+                                if (!targetNote.IsEncrypted)
+                                {
+                                    await App.Vault.SaveCrashRecoveryEntryAsync(targetNote.Id, targetNote.Title, targetNote.DocFormat, content);
+                                }
+                                await App.Vault.SaveNoteContentAsync(targetNote, content, unlockPwd, createRevision: false);
+                            }
+                        }
                     }
                     break;
 
@@ -634,12 +939,30 @@ public sealed partial class MainWindow : Window
                     if (_currentNote is not null && !_currentNote.IsDeleted && hasPayload)
                     {
                         var fileName = payload.GetProperty("fileName").GetString() ?? "image.png";
-                        var mimeType = payload.GetProperty("mimeType").GetString() ?? "image/png";
+                        var mimeType = (payload.GetProperty("mimeType").GetString() ?? "image/png").Trim();
                         var b64 = payload.GetProperty("base64Data").GetString() ?? "";
+
+                        if (!AllowedPastedAssetMimeTypes.Contains(mimeType))
+                        {
+                            StatusLeftText.Text = $"⚠️ 已拦截不受支持的粘贴媒体类型：{mimeType}";
+                            break;
+                        }
+                        if (b64.Length == 0 || b64.Length > (MaxPastedAssetBytes / 3 + 4) * 4)
+                        {
+                            StatusLeftText.Text = "⚠️ 粘贴媒体体积超出 25 MB 上限或内容为空，已拒绝写入。";
+                            break;
+                        }
+
                         var bytes = Convert.FromBase64String(b64);
+                        if (bytes.Length == 0 || bytes.Length > MaxPastedAssetBytes)
+                        {
+                            StatusLeftText.Text = "⚠️ 粘贴媒体解码体积超出 25 MB 上限，已拒绝写入。";
+                            break;
+                        }
+
                         var att = await App.Vault.SaveAttachmentAsync(_currentNote.Id, fileName, mimeType, bytes, isInline: true);
                         var localUrl = $"https://vault.mknote.local/attachments/{att.Sha256}";
-                        SendToEditor("editor.insertMedia", new { url = localUrl, fileName = att.FileName, isImage = mimeType.StartsWith("image/") });
+                        SendToEditor("editor.insertMedia", new { url = localUrl, fileName = att.FileName, isImage = mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) });
                         await RefreshAttachmentsAsync(_currentNote.Id);
                     }
                     break;
@@ -725,7 +1048,7 @@ public sealed partial class MainWindow : Window
         await RefreshNoteListAsync(selectNoteId ?? _currentNote?.Id);
     }
 
-    private async Task RefreshNoteListAsync(string? selectNoteId = null)
+    private async Task RefreshNoteListAsync(string? selectNoteId = null, CancellationToken ct = default)
     {
         var filter = new NoteQueryFilter(
             CategoryId: _selectedCategoryId,
@@ -736,7 +1059,8 @@ public sealed partial class MainWindow : Window
             FormatFilter: _formatFilter,
             SearchQuery: SearchBox.Text);
 
-        var notes = await App.Vault.QueryNotesAsync(filter);
+        var notes = await App.Vault.QueryNotesAsync(filter, ct);
+        if (ct.IsCancellationRequested) return;
         var rows = notes.Select(n => new NoteListRow(n)).ToList();
         NoteListView.ItemsSource = rows;
 
@@ -1002,6 +1326,7 @@ public sealed partial class MainWindow : Window
         UpdateWordCountDisplay(MarkdownAnalyzer.ComputeWordCountStats(content, note.DocFormat));
         await RefreshInspectorAsync(note, content);
         await RefreshAttachmentsAsync(note.Id);
+        ScheduleRestoreEditorFocus("load_note");
     }
 
     // ==================== Interactive Tag Chips (Both Rich Text & Markdown) ====================
@@ -1493,8 +1818,19 @@ public sealed partial class MainWindow : Window
 
     private async void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
-        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
-            await RefreshNoteListAsync();
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+        // 200ms 防抖 + 取消前序检索，避免每次按键并发扫库引发 CPU/IO 风暴与乱序覆盖结果（CQR-12）
+        _searchDebounceCts?.Cancel();
+        _searchDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _searchDebounceCts = cts;
+        try
+        {
+            await Task.Delay(200, cts.Token);
+            if (cts.IsCancellationRequested) return;
+            await RefreshNoteListAsync(ct: cts.Token);
+        }
+        catch (OperationCanceledException) { }
     }
 
     // ==================== Note Actions: Rename, Pin, Star, Delete, Revisions ====================
@@ -1625,15 +1961,38 @@ public sealed partial class MainWindow : Window
         _autoSyncTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(_settings.Sync.AutoSyncMinutes) };
         _autoSyncTimer.Tick += async (_, _) =>
         {
-            if (_syncRunning || string.IsNullOrWhiteSpace(_settings.Sync.EndpointUrl)) return;
-            _syncRunning = true;
+            if (string.IsNullOrWhiteSpace(_settings.Sync.EndpointUrl)) return;
+            // 统一获取进程级同步互斥锁，杜绝自动同步与 SyncWindow 手动同步/自动备份三路并发冲突（CQR-08）
+            if (!await App.SyncLock.WaitAsync(0)) return;
             try
             {
                 var svc = new EncryptedSyncService();
                 var pwd = App.Vault.UnprotectSecret(_settings.Sync.ProtectedPasswordBase64);
                 var e2ee = App.Vault.UnprotectSecret(_settings.Sync.ProtectedE2eePassphraseBase64);
-                var syncSnapshot = _settings.Sync;
+                // 传递浅拷贝快照至后台线程池，杜绝跨线程共享可变 _settings.Sync（CQR-08）
+                var src = _settings.Sync;
+                var syncSnapshot = new SyncSettings
+                {
+                    Provider = src.Provider,
+                    EndpointUrl = src.EndpointUrl,
+                    RemotePath = src.RemotePath,
+                    Username = src.Username,
+                    ProtectedPasswordBase64 = src.ProtectedPasswordBase64,
+                    AllowSelfSignedLanCert = src.AllowSelfSignedLanCert,
+                    WebDavPinnedCertSha256 = src.WebDavPinnedCertSha256,
+                    EnableE2EE = src.EnableE2EE,
+                    ProtectedE2eePassphraseBase64 = src.ProtectedE2eePassphraseBase64,
+                    SyncMode = src.SyncMode,
+                    AutoSyncMinutes = src.AutoSyncMinutes,
+                    LastSyncTimeUtc = src.LastSyncTimeUtc,
+                    LastSyncSummary = src.LastSyncSummary
+                };
                 var report = await Task.Run(() => svc.SynchronizeAsync(App.Vault, syncSnapshot, pwd, e2ee));
+                if (!string.IsNullOrEmpty(syncSnapshot.WebDavPinnedCertSha256) &&
+                    string.Equals(syncSnapshot.EndpointUrl, _settings.Sync.EndpointUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    _settings.Sync.WebDavPinnedCertSha256 = syncSnapshot.WebDavPinnedCertSha256;
+                }
                 _settings.Sync.LastSyncTimeUtc = report.CompletedAtUtc;
                 _settings.Sync.LastSyncSummary = $"+{report.UploadedNotes}/↓{report.DownloadedNotes}"
                     + (report.DeletedRemoteNotes + report.DeletedLocalNotes > 0
@@ -1652,7 +2011,7 @@ public sealed partial class MainWindow : Window
             }
             finally
             {
-                _syncRunning = false;
+                App.SyncLock.Release();
             }
         };
         _autoSyncTimer.Start();
@@ -1771,10 +2130,47 @@ public sealed partial class MainWindow : Window
             Value = Math.Clamp((int)Math.Round(_settings.GlobalBgImageOpacity * 100), 5, 100)
         };
 
-        // 4. Startup, Tray, Line Numbers & Vim
-        var autoStartToggle = new ToggleSwitch { Header = Strings.T("set_autostart"), IsOn = AutoStartService.IsEnabled() };
+        // 4. Startup, Tray, Auto-Backup, Line Numbers & Vim
+        // 便携模式严禁读写宿主机开机自启注册表，杜绝污染宿主机或误删已装标准版自启项（CQR-13）
+        ToggleSwitch? autoStartToggle = App.Vault.IsPortableMode
+            ? null
+            : new ToggleSwitch { Header = Strings.T("set_autostart"), IsOn = AutoStartService.IsEnabled() };
         var closeToTrayToggle = new ToggleSwitch { Header = Strings.T("set_close_tray"), IsOn = _settings.CloseToTray };
-        var lockOnTrayToggle = new ToggleSwitch { Header = "隐藏到托盘时自动锁定保险库", IsOn = _settings.LockOnMinimize };
+        var minimizeToTrayToggle = new ToggleSwitch { Header = Strings.T("set_minimize_tray"), IsOn = _settings.MinimizeToTray };
+        var lockOnTrayToggle = new ToggleSwitch { Header = "隐藏到托盘 / 最小化时自动锁定保险库", IsOn = _settings.LockOnMinimize };
+        var autoBackupToggle = new ToggleSwitch { Header = Strings.T("set_auto_backup"), IsOn = _settings.EnableAutoBackup };
+        var autoBackupHoursBox = new NumberBox
+        {
+            Header = Strings.T("set_auto_backup_hours"),
+            Value = Math.Clamp(_settings.AutoBackupIntervalHours, 1, 720),
+            Minimum = 1,
+            Maximum = 720,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+        };
+        var autoBackupMaxBox = new NumberBox
+        {
+            Header = Strings.T("set_auto_backup_max"),
+            Value = Math.Clamp(_settings.MaxBackupCount, 1, 100),
+            Minimum = 1,
+            Maximum = 100,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline
+        };
+        var customBackupDirBox = new TextBox
+        {
+            Header = Strings.T("set_backup_dir"),
+            Text = _settings.CustomBackupDir ?? string.Empty,
+            PlaceholderText = Path.Combine(App.Vault.VaultRootPath, "backups")
+        };
+        var pickBackupDirBtn = new Button { Content = Strings.T("set_backup_dir_pick") };
+        pickBackupDirBtn.Click += async (_, _) =>
+        {
+            var picker = new FolderPicker();
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            picker.FileTypeFilter.Add("*");
+            var folder = await picker.PickSingleFolderAsync();
+            if (folder is not null)
+                customBackupDirBox.Text = folder.Path;
+        };
         var showLineNumbersToggle = new ToggleSwitch { Header = Strings.T("set_show_line_numbers"), IsOn = _settings.ShowLineNumbers };
         var vimToggle = new ToggleSwitch { Header = Strings.T("set_vim"), IsOn = _settings.EnableVimMode };
         var jkToggle = new ToggleSwitch { Header = Strings.T("set_vim_jk"), IsOn = _settings.VimJkEscape };
@@ -1810,9 +2206,16 @@ public sealed partial class MainWindow : Window
         sp.Children.Add(showLineNumbersToggle);
         sp.Children.Add(vimToggle);
         sp.Children.Add(jkToggle);
-        sp.Children.Add(autoStartToggle);
+        if (autoStartToggle is not null)
+            sp.Children.Add(autoStartToggle);
         sp.Children.Add(closeToTrayToggle);
+        sp.Children.Add(minimizeToTrayToggle);
         sp.Children.Add(lockOnTrayToggle);
+        sp.Children.Add(autoBackupToggle);
+        sp.Children.Add(autoBackupHoursBox);
+        sp.Children.Add(autoBackupMaxBox);
+        sp.Children.Add(customBackupDirBox);
+        sp.Children.Add(pickBackupDirBtn);
 
         // 便携模式下提供可选 MKP2 强口令信封保护（原位无损重封装 vault.key，不重置数据库）
         PasswordBox? portableNewPwdBox = null;
@@ -1870,14 +2273,17 @@ public sealed partial class MainWindow : Window
 
         if (await dlg.ShowAsync() == ContentDialogResult.Primary)
         {
-            try
+            if (!App.Vault.IsPortableMode && autoStartToggle is not null)
             {
-                AutoStartService.SetEnabled(autoStartToggle.IsOn);
-                _settings.AutoStartWithWindows = autoStartToggle.IsOn;
-            }
-            catch (Exception ex)
-            {
-                StatusLeftText.Text = $"AutoStart Error: {ex.Message}";
+                try
+                {
+                    AutoStartService.SetEnabled(autoStartToggle.IsOn);
+                    _settings.AutoStartWithWindows = autoStartToggle.IsOn;
+                }
+                catch (Exception ex)
+                {
+                    StatusLeftText.Text = $"AutoStart Error: {ex.Message}";
+                }
             }
 
             _settings.Language = (langCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "zh-CN";
@@ -1889,24 +2295,30 @@ public sealed partial class MainWindow : Window
 
             _settings.GlobalBgImageSha256 = pendingBgSha;
 
+            string? customStatusMessage = null;
             if (App.Vault.IsPortableMode)
             {
                 if (portableRemovePwdCheck?.IsChecked == true)
                 {
                     await App.Vault.SetPortablePassphraseAsync(null);
-                    StatusLeftText.Text = "✓ 已恢复为免口令便携信封 (MKVP)，数据完好无损";
+                    customStatusMessage = "✓ 已恢复为免口令便携信封 (MKVP)，数据完好无损";
                 }
                 else if (portableNewPwdBox is not null && !string.IsNullOrEmpty(portableNewPwdBox.Password))
                 {
                     await App.Vault.SetPortablePassphraseAsync(portableNewPwdBox.Password);
-                    StatusLeftText.Text = "✓ 便携库已原地无损升级为强口令加密信封 (MKP2 · PBKDF2-SHA512)";
+                    customStatusMessage = "✓ 便携库已原地无损升级为强口令加密信封 (MKP2 · PBKDF2-SHA512)";
                 }
             }
             _settings.GlobalBgImageFit = (bgFitCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "cover";
             _settings.GlobalBgImageOpacity = Math.Clamp(bgOpacitySlider.Value / 100.0, 0.05, 1.0);
 
             _settings.CloseToTray = closeToTrayToggle.IsOn;
+            _settings.MinimizeToTray = minimizeToTrayToggle.IsOn;
             _settings.LockOnMinimize = lockOnTrayToggle.IsOn;
+            _settings.EnableAutoBackup = autoBackupToggle.IsOn;
+            _settings.AutoBackupIntervalHours = double.IsNaN(autoBackupHoursBox.Value) ? 24 : Math.Clamp((int)autoBackupHoursBox.Value, 1, 720);
+            _settings.MaxBackupCount = double.IsNaN(autoBackupMaxBox.Value) ? 15 : Math.Clamp((int)autoBackupMaxBox.Value, 1, 100);
+            _settings.CustomBackupDir = string.IsNullOrWhiteSpace(customBackupDirBox.Text) ? null : customBackupDirBox.Text.Trim();
             _settings.ShowLineNumbers = showLineNumbersToggle.IsOn;
             _settings.EnableVimMode = vimToggle.IsOn;
             _settings.VimJkEscape = jkToggle.IsOn;
@@ -1929,7 +2341,8 @@ public sealed partial class MainWindow : Window
             if (_currentNote is not null && !_currentNote.IsDeleted)
                 await LoadNoteIntoEditorAsync(_currentNote);
             await RefreshNoteListAsync(_currentNote?.Id);
-            StatusLeftText.Text = $"✓ {Strings.T("dlg_save")}";
+            StartAutoBackupScheduler();
+            StatusLeftText.Text = customStatusMessage ?? $"✓ {Strings.T("dlg_save")}";
         }
     }
 
@@ -2207,6 +2620,9 @@ public sealed partial class MainWindow : Window
 
     private void ShellRoot_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
+        // 锁屏状态下拦截全部应用级快捷键（防 Ctrl+Shift+A 截屏、Ctrl+J/P/Tab 切笔记加载明文绕过锁屏，CQR-03）
+        if (IsAppLocked) return;
+
         if (e.Key == Windows.System.VirtualKey.Escape && _isGraphOpen)
         {
             e.Handled = true;
@@ -2278,9 +2694,11 @@ public sealed partial class MainWindow : Window
         {
             var pwdBox = new PasswordBox { PlaceholderText = "设置该笔记的独立加密密码" };
             var hintBox = new TextBox { PlaceholderText = "密码提示（可选）" };
+            var clearRevCheck = new CheckBox { Content = Strings.T("set_clear_revisions_on_encrypt"), IsChecked = true };
             var panel = new StackPanel { Spacing = 8 };
             panel.Children.Add(pwdBox);
             panel.Children.Add(hintBox);
+            panel.Children.Add(clearRevCheck);
 
             var dlg = new ContentDialog
             {
@@ -2295,6 +2713,11 @@ public sealed partial class MainWindow : Window
             {
                 var plain = await App.Vault.ReadNoteContentAsync(_currentNote);
                 await App.Vault.SetNoteEncryptionAsync(_currentNote.Id, plain, pwdBox.Password, hintBox.Text);
+                await App.Vault.ClearCrashRecoveryEntryAsync(_currentNote.Id);
+                if (clearRevCheck.IsChecked == true)
+                {
+                    await App.Vault.DeleteNoteRevisionsAsync(_currentNote.Id);
+                }
                 _unlockedSessionPasswords.Remove(_currentNote.Id);
                 _currentUnlockPassword = null;
                 await RefreshAllListsAsync(_currentNote.Id);
@@ -2397,25 +2820,46 @@ public sealed partial class MainWindow : Window
 
     private async void ShowAppLockOverlay()
     {
+        // 首行同步显示锁屏遮罩（Fail-Closed），彻底消除 await WindowsHelloHelper 期间的异步 Fail-Open 窗口（CQR-02）
+        AppLockOverlay.Visibility = Visibility.Visible;
+        HelloUnlockBtn.Visibility = Visibility.Collapsed;
+
         _unlockedSessionPasswords.Clear();
         _currentUnlockPassword = null;
+        // 锁屏时同步清空编辑器 DOM 与内存明文检索缓存，防止离席态滞留敏感明文（ADR-007）
+        SendToEditor("editor.clear", new { });
+        App.Vault.ClearSearchCache();
+
         AppLockPwdBox.Password = "";
         AppLockErrText.Text = "";
         AppLockHintText.Text = string.IsNullOrWhiteSpace(_settings.AppLockPasswordHint)
             ? Strings.T("status_encrypted")
             : _settings.AppLockPasswordHint;
-        HelloUnlockBtn.Visibility = _settings.UseWindowsHello && await WindowsHelloHelper.IsAvailableAsync()
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        AppLockOverlay.Visibility = Visibility.Visible;
+
+        if (_settings.UseWindowsHello)
+        {
+            try
+            {
+                if (await WindowsHelloHelper.IsAvailableAsync() && IsAppLocked)
+                {
+                    HelloUnlockBtn.Visibility = Visibility.Visible;
+                }
+            }
+            catch
+            {
+                HelloUnlockBtn.Visibility = Visibility.Collapsed;
+            }
+        }
     }
 
-    private void UnlockApp_Click(object sender, RoutedEventArgs e)
+    private async void UnlockApp_Click(object sender, RoutedEventArgs e)
     {
         if (NoteCryptoService.VerifyAppLockPassword(AppLockPwdBox.Password, _settings.AppLockPasswordHash, _settings.AppLockPasswordSalt))
         {
             AppLockOverlay.Visibility = Visibility.Collapsed;
             AppLockPwdBox.Password = "";
+            if (_currentNote is not null)
+                await LoadNoteIntoEditorAsync(_currentNote);
         }
         else
         {
@@ -2426,9 +2870,15 @@ public sealed partial class MainWindow : Window
     private async void UnlockAppWithHello_Click(object sender, RoutedEventArgs e)
     {
         if (await WindowsHelloHelper.RequestUnlockAsync())
+        {
             AppLockOverlay.Visibility = Visibility.Collapsed;
+            if (_currentNote is not null)
+                await LoadNoteIntoEditorAsync(_currentNote);
+        }
         else
+        {
             AppLockErrText.Text = Strings.T("err_win_hello_failed");
+        }
     }
 
     private void StartIdleLockMonitor()
@@ -2617,17 +3067,22 @@ public sealed partial class MainWindow : Window
     // ==================== Backup & Migration ====================
     private async void CreateBackup_Click(object sender, RoutedEventArgs e)
     {
-        var path = await App.Vault.CreateLocalBackupAsync(_settings.CustomBackupDir);
-        StatusLeftText.Text = string.Format(Strings.T("status_backup_created"), path);
+        try
+        {
+            var path = await App.Vault.CreateLocalBackupAsync(_settings.CustomBackupDir);
+            StatusLeftText.Text = string.Format(Strings.T("status_backup_created"), path);
+        }
+        catch (Exception ex)
+        {
+            StatusLeftText.Text = $"⚠️ 备份失败：{ex.Message}";
+        }
     }
 
     private static void LogSyncError(Exception ex)
     {
         try
         {
-            var logDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MKNoteNext", "Logs");
+            var logDir = App.ResolveLogDirectory();
             Directory.CreateDirectory(logDir);
             var logPath = Path.Combine(logDir, "sync.log");
             File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] AutoSync Error: {ex.GetType().Name}: {ex.Message}\n");
@@ -2647,7 +3102,16 @@ public sealed partial class MainWindow : Window
         if (folder is null) return;
 
         StatusLeftText.Text = "正在扫描并导入 Markdown 文件夹（自动检测重复文档）...";
-        var res = await Task.Run(() => App.Migration.ImportMarkdownFolderAsync(folder.Path));
+        ImportSummary res;
+        Interlocked.Increment(ref _activeMigrationCount);
+        try
+        {
+            res = await Task.Run(() => App.Migration.ImportMarkdownFolderAsync(folder.Path));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeMigrationCount);
+        }
         StatusLeftText.Text = FormatImportStatus("Markdown 文件夹", res);
         await RefreshAllListsAsync();
         await ShowImportResultDialogIfNeededAsync("Markdown 文件夹导入结果", res);
@@ -3329,7 +3793,16 @@ public sealed partial class MainWindow : Window
         if (file is null) return;
 
         StatusLeftText.Text = "正在导入本地 SQLite 数据库（自动检测重复文档）...";
-        var res = await Task.Run(() => App.Migration.ImportLegacyDbAsync(file.Path));
+        ImportSummary res;
+        Interlocked.Increment(ref _activeMigrationCount);
+        try
+        {
+            res = await Task.Run(() => App.Migration.ImportLegacyDbAsync(file.Path));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeMigrationCount);
+        }
         StatusLeftText.Text = FormatImportStatus("SQLite 数据库", res);
         await RefreshAllListsAsync();
         await ShowImportResultDialogIfNeededAsync("SQLite 数据库导入结果", res);
@@ -3348,26 +3821,34 @@ public sealed partial class MainWindow : Window
         var dupTitles = new List<string>();
         var errors = new List<string>();
 
-        await Task.Run(async () =>
+        Interlocked.Increment(ref _activeMigrationCount);
+        try
         {
-            foreach (var file in files)
+            await Task.Run(async () =>
             {
-                try
+                foreach (var file in files)
                 {
-                    var res = await App.Migration.ImportMknoteFileAsync(file.Path);
-                    totalCats += res.CategoriesImported;
-                    totalNotes += res.NotesImported;
-                    totalAtts += res.AttachmentsImported;
-                    totalDups += res.DuplicateCount;
-                    if (res.DuplicateTitles is { Count: > 0 })
-                        dupTitles.AddRange(res.DuplicateTitles);
+                    try
+                    {
+                        var res = await App.Migration.ImportMknoteFileAsync(file.Path);
+                        totalCats += res.CategoriesImported;
+                        totalNotes += res.NotesImported;
+                        totalAtts += res.AttachmentsImported;
+                        totalDups += res.DuplicateCount;
+                        if (res.DuplicateTitles is { Count: > 0 })
+                            dupTitles.AddRange(res.DuplicateTitles);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add($"{file.Name}: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    errors.Add($"{file.Name}: {ex.Message}");
-                }
-            }
-        });
+            });
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeMigrationCount);
+        }
 
         var combined = new ImportSummary(totalCats, totalNotes, errors.Count, errors, totalAtts, totalDups, dupTitles);
         StatusLeftText.Text = FormatImportStatus(".mknote 归档", combined);
@@ -3384,7 +3865,16 @@ public sealed partial class MainWindow : Window
         if (folder is null) return;
 
         StatusLeftText.Text = "正在导入 HTML 文件夹与关联图片（自动检测重复文档）...";
-        var res = await Task.Run(() => App.Migration.ImportHtmlFolderAsync(folder.Path));
+        ImportSummary res;
+        Interlocked.Increment(ref _activeMigrationCount);
+        try
+        {
+            res = await Task.Run(() => App.Migration.ImportHtmlFolderAsync(folder.Path));
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeMigrationCount);
+        }
         StatusLeftText.Text = FormatImportStatus("HTML 文件夹", res);
         await RefreshAllListsAsync();
         await ShowImportResultDialogIfNeededAsync("HTML 文件夹导入结果", res);

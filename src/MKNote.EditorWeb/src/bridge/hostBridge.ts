@@ -25,7 +25,7 @@ class HostBridge {
   private listeners = new Set<MessageHandler>();
 
   constructor() {
-    if (window.chrome?.webview) {
+    if (typeof window !== 'undefined' && window.chrome?.webview) {
       window.chrome.webview.addEventListener('message', (ev) => {
         try {
           const data = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
@@ -44,7 +44,7 @@ class HostBridge {
 
   postEvent(method: string, payload?: any): void {
     const env: HostEnvelope = { type: 'event', method, payload };
-    if (window.chrome?.webview) {
+    if (typeof window !== 'undefined' && window.chrome?.webview) {
       window.chrome.webview.postMessage(env);
     } else {
       console.debug('[Bridge->Host]', method, payload);

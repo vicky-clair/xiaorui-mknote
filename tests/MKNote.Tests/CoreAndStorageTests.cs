@@ -700,8 +700,12 @@ public sealed class CoreAndStorageTests : IDisposable
         Assert.False(WebDavSyncTransport.IsPrivateLanHost("172.32.0.1"));
         Assert.False(WebDavSyncTransport.IsPrivateLanHost("192.169.1.1"));
         Assert.False(WebDavSyncTransport.IsPrivateLanHost(""));
+    }
 
-        // 验证便携模式既有 MKVP vault.key 读写向下兼容，不破坏老数据
+    [Fact]
+    public void VaultKeyManager_PortablePassphrase_Mkp2_Lifecycle_And_CorruptEnvelopeGuard()
+    {
+        // 1. 验证便携模式既有 MKVP vault.key 读写向下兼容，不破坏老数据
         var portableDir = Path.Combine(_tempVault, "portable_compat");
         var km1 = VaultKeyManager.LoadOrCreate(portableDir, isPortableMode: true);
         Assert.Equal(VaultKeyProtectionMode.PortableEnvelope, km1.ProtectionMode);
@@ -712,7 +716,7 @@ public sealed class CoreAndStorageTests : IDisposable
         Assert.Equal(km1.SqlCipherPasswordHex, km2.SqlCipherPasswordHex);
         Assert.Equal("既有便携库数据兼容测试", km2.DecryptString(cipher));
 
-        // 无损原地升级 MKVP -> MKP2（强口令 PBKDF2-SHA512 保护），主密钥与既有密文完全一致
+        // 2. 无损原地升级 MKVP -> MKP2（强口令 PBKDF2-SHA512 保护），主密钥与既有密文完全一致
         km2.RewrapAsPortablePassphrase(portableDir, "PortableStrongPass#2026");
         Assert.Equal(VaultKeyProtectionMode.PortablePassphrase, km2.ProtectionMode);
         Assert.True(VaultKeyManager.RequiresPortablePassphrase(portableDir));
@@ -728,12 +732,498 @@ public sealed class CoreAndStorageTests : IDisposable
         Assert.Equal(km1.SqlCipherPasswordHex, km3.SqlCipherPasswordHex);
         Assert.Equal("既有便携库数据兼容测试", km3.DecryptString(cipher));
 
-        // 可无损退回 MKVP 免口令便携信封，仍不丢失任何数据
+        // 3. 可无损退回 MKVP 免口令便携信封，仍不丢失任何数据
         km3.RewrapAsLegacyPortable(portableDir);
         Assert.False(VaultKeyManager.RequiresPortablePassphrase(portableDir));
         var km4 = VaultKeyManager.LoadOrCreate(portableDir, isPortableMode: true);
         Assert.Equal(km1.SqlCipherPasswordHex, km4.SqlCipherPasswordHex);
         Assert.Equal("既有便携库数据兼容测试", km4.DecryptString(cipher));
+
+        // 4. 直接初始化 MKP2 便携强口令库
+        var directDir = Path.Combine(_tempVault, "portable_direct_mkp2");
+        var kmDirect = VaultKeyManager.LoadOrCreate(directDir, isPortableMode: true, portablePassphrase: "DirectPass#2026");
+        Assert.Equal(VaultKeyProtectionMode.PortablePassphrase, kmDirect.ProtectionMode);
+        Assert.True(VaultKeyManager.RequiresPortablePassphrase(directDir));
+        var kmDirectReload = VaultKeyManager.LoadOrCreate(directDir, isPortableMode: true, portablePassphrase: "DirectPass#2026");
+        Assert.Equal(kmDirect.SqlCipherPasswordHex, kmDirectReload.SqlCipherPasswordHex);
+
+        // 5. 截断/损坏的 MKP2 文件（< 84B）：RequiresPortablePassphrase 返回 false，LoadOrCreate 明确报错且绝不静默覆写原文件
+        var corruptDir = Path.Combine(_tempVault, "portable_corrupt_mkp2");
+        Directory.CreateDirectory(corruptDir);
+        var corruptKeyFile = Path.Combine(corruptDir, "vault.key");
+        var truncatedBytes = Encoding.ASCII.GetBytes("MKP2_TRUNCATED_20B!!");
+        File.WriteAllBytes(corruptKeyFile, truncatedBytes);
+
+        Assert.False(VaultKeyManager.RequiresPortablePassphrase(corruptDir));
+        Assert.ThrowsAny<System.Security.Cryptography.CryptographicException>(() =>
+            VaultKeyManager.LoadOrCreate(corruptDir, isPortableMode: true, portablePassphrase: "AnyPass"));
+        Assert.Equal(truncatedBytes, File.ReadAllBytes(corruptKeyFile));
+    }
+
+    [Fact]
+    public void Sync_E2ee_Rejects_MkspDowngrade_And_WebDav_Blocks_UnsafeRedirects()
+    {
+        // E2EE 开启态下必须硬拒绝远端 MKSP 明文降级封包
+        var plainBytes = Encoding.UTF8.GetBytes("{\"forged\":\"tombstone\"}");
+        var mkspBlob = EncryptedSyncService.WrapPayload(plainBytes, enableE2ee: false, passphrase: null);
+
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            EncryptedSyncService.UnwrapPayload(mkspBlob, expectE2ee: true, passphrase: "SyncStrongPassword!"));
+
+        // 仅显式关闭 E2EE 时允许解析 MKSP
+        var unwrapped = EncryptedSyncService.UnwrapPayload(mkspBlob, expectE2ee: false, passphrase: null);
+        Assert.Equal(plainBytes, unwrapped);
+
+        // WebDAV 重定向安全校验：允许同源路径修正与同主机 http->https 升级
+        Assert.True(WebDavSyncTransport.IsSafeRedirect(
+            new Uri("https://dav.example.com/notes"),
+            new Uri("https://dav.example.com/notes/")));
+        Assert.True(WebDavSyncTransport.IsSafeRedirect(
+            new Uri("http://dav.example.com/notes"),
+            new Uri("https://dav.example.com/notes/")));
+
+        // 严禁 HTTPS -> HTTP 协议降级、跨主机与跨端口重定向
+        Assert.False(WebDavSyncTransport.IsSafeRedirect(
+            new Uri("https://dav.example.com/notes"),
+            new Uri("http://dav.example.com/notes")));
+        Assert.False(WebDavSyncTransport.IsSafeRedirect(
+            new Uri("https://dav.example.com/notes"),
+            new Uri("https://evil.example.net/notes")));
+        Assert.False(WebDavSyncTransport.IsSafeRedirect(
+            new Uri("https://dav.example.com:8443/notes"),
+            new Uri("https://dav.example.com:9443/notes")));
+    }
+
+    [Fact]
+    public async Task CrashRecovery_IgnoresStaleMkr_And_Initialize_NeverDeletesUserSubdirectories()
+    {
+        // 1. 预先在 VaultRootPath 下放置用户自定义 notes/ 目录，验证 InitializeAsync 绝不静默删除
+        var safeDir = Path.Combine(_tempVault, "safe_startup_vault");
+        var userNotesDir = Path.Combine(safeDir, "notes");
+        Directory.CreateDirectory(userNotesDir);
+        var sentinelFile = Path.Combine(userNotesDir, "keep_me.txt");
+        await File.WriteAllTextAsync(sentinelFile, "user-owned-file");
+
+        var repo = new SqliteVaultRepository(safeDir);
+        await repo.InitializeAsync();
+        Assert.True(File.Exists(sentinelFile));
+        Assert.Equal("user-owned-file", await File.ReadAllTextAsync(sentinelFile));
+
+        // 2. 验证过期的 .mkr 日志不会静默回滚库内更新后的正文
+        var cats = await repo.GetCategoriesAsync();
+        var note = await repo.CreateNoteAsync("崩溃防回滚测试", DocumentFormat.Markdown, cats[0].Id, "初始正文");
+        await repo.SaveCrashRecoveryEntryAsync(note.Id, note.Title, note.DocFormat, "旧的崩溃草稿");
+
+        // 稍作等待确保新提交时间戳严格大于 .mkr SavedAt，且手动保留一份旧 .mkr 模拟清理失败残留
+        var mkrPath = Path.Combine(safeDir, "recovery", $"{note.Id}.mkr");
+        var staleMkrBytes = await File.ReadAllBytesAsync(mkrPath);
+        await Task.Delay(50);
+        await repo.SaveNoteContentAsync(note, "用户最新提交正文");
+        await File.WriteAllBytesAsync(mkrPath, staleMkrBytes);
+
+        var recovered = await repo.RecoverPendingDirtyNotesAsync();
+        Assert.Empty(recovered);
+        Assert.Equal("用户最新提交正文", await repo.ReadNoteContentAsync(note));
+        Assert.False(File.Exists(mkrPath));
+
+        // 3. 验证 ClearSearchCache 可安全清空缓存不抛异常
+        repo.ClearSearchCache();
+    }
+
+    [Fact]
+    public void ShortcutGuard_TryParseGlobalHotKey_AllowsDefaults_And_BlocksDangerousCombos()
+    {
+        // 三个默认全局热键必须可合法解析（不与 IsReservedAppShortcut 冲突）
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Alt+M", out var m1, out var vk1, out var err1));
+        Assert.Equal(0x0002u | 0x0001u, m1);
+        Assert.Equal((uint)'M', vk1);
+        Assert.Null(err1);
+
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Alt+N", out _, out var vk2, out _));
+        Assert.Equal((uint)'N', vk2);
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Alt+F", out _, out var vk3, out _));
+        Assert.Equal((uint)'F', vk3);
+        Assert.True(ShortcutGuard.TryParseGlobalHotKey("Win+Shift+F9", out var m4, out var vk4, out _));
+        Assert.Equal(0x0008u | 0x0004u, m4);
+        Assert.Equal(0x78u, vk4); // VK_F9
+
+        // 危险系统键与缺少修饰键的组合必须拦截
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Alt+F4", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("Ctrl+Alt+Delete", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("M", out _, out _, out _));
+        Assert.False(ShortcutGuard.TryParseGlobalHotKey("", out _, out _, out _));
+    }
+
+    [Fact]
+    public void WebDav_TofuCertificatePinning_DetectsFirstPin_Match_And_MitmMismatch()
+    {
+        var fp1 = "AA11BB22CC33DD44EE55FF6600112233445566778899AABBCCDDEEFF00112233";
+        var fp2 = "FF99EE88DD77CC66BB55AA4433221100FF99EE88DD77CC66BB55AA4433221100";
+
+        // 首次连接无既有指纹 -> NewlyPinned
+        Assert.Equal(WebDavSyncTransport.TofuPinDecision.NewlyPinned, WebDavSyncTransport.EvaluateTofuCertificatePin("", fp1));
+        // 指纹匹配（忽略大小写与冒号分隔） -> Matched
+        Assert.Equal(WebDavSyncTransport.TofuPinDecision.Matched, WebDavSyncTransport.EvaluateTofuCertificatePin(fp1, fp1.ToLowerInvariant()));
+        // 证书指纹变化 -> 阻断 MITM
+        Assert.Equal(WebDavSyncTransport.TofuPinDecision.MismatchBlocked, WebDavSyncTransport.EvaluateTofuCertificatePin(fp1, fp2));
+        Assert.Equal(WebDavSyncTransport.TofuPinDecision.MismatchBlocked, WebDavSyncTransport.EvaluateTofuCertificatePin(fp1, ""));
+    }
+
+    [Fact]
+    public async Task AutoBackup_WriteVerifyPrune_PreservesManualAndUnrelatedFiles()
+    {
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+
+        var backupDir = Path.Combine(_tempVault, "custom_auto_backups");
+        Directory.CreateDirectory(backupDir);
+
+        // 预置手动备份、用户无关文件以及两份更早的自动备份
+        var manualPath = await repo.CreateLocalBackupAsync(backupDir);
+        var unrelated = Path.Combine(backupDir, "user_important.txt");
+        await File.WriteAllTextAsync(unrelated, "do-not-delete");
+        var oldAuto1 = Path.Combine(backupDir, "MKNoteAutoBackup_20240101_000001Z.mkbackup");
+        var oldAuto2 = Path.Combine(backupDir, "MKNoteAutoBackup_20240102_000002Z.mkbackup");
+        await File.WriteAllTextAsync(oldAuto1, "old1");
+        await File.WriteAllTextAsync(oldAuto2, "old2");
+
+        // 执行自动备份并设置最大保留 2 份 -> 应仅删最旧的 oldAuto1，保留最新自动备份与 oldAuto2
+        var newest = await repo.CreateAutoBackupAsync(backupDir, maxBackupCount: 2);
+        Assert.True(File.Exists(newest));
+        Assert.False(File.Exists(oldAuto1));
+        Assert.True(File.Exists(oldAuto2));
+
+        // 手动备份与用户无关文件必须完好无损
+        Assert.True(File.Exists(manualPath));
+        Assert.True(File.Exists(unrelated));
+
+        // 验证 GetLatestAutoBackupUtc 可准确解析最新自动备份 UTC 时间戳
+        var latestUtc = repo.GetLatestAutoBackupUtc(backupDir);
+        Assert.NotNull(latestUtc);
+        Assert.True(latestUtc!.Value > new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Storage_StreamingMediaBlobs_AtomicSyncedUpsert_And_DeleteRevisions()
+    {
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+        var cats = await repo.GetCategoriesAsync();
+        var note = await repo.CreateNoteAsync("M1流式与快照测试", DocumentFormat.Markdown, cats[0].Id, "初版正文");
+
+        // 1. 保存附件并验证按哈希列举 + 单项流式解密读取
+        var imgBytes = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4 };
+        var att = await repo.SaveAttachmentAsync(note.Id, "demo.png", "image/png", imgBytes, isInline: true);
+        var hashes = await repo.ListMediaBlobHashesAsync();
+        Assert.Contains(att.Sha256, hashes);
+
+        var single = await repo.ExportSingleMediaBlobAsync(att.Sha256);
+        Assert.NotNull(single);
+        Assert.Equal(imgBytes, single!.Value.Data);
+
+        // 2. 验证 UpsertSyncedNoteAsync 精确保留远端时间戳且原子提交
+        var remoteTime = new DateTimeOffset(2026, 6, 15, 12, 30, 0, TimeSpan.Zero);
+        note.UpdatedAt = remoteTime;
+        await repo.UpsertSyncedNoteAsync(note, "远端同步更新正文");
+        var reloaded = await repo.GetNoteByIdAsync(note.Id);
+        Assert.NotNull(reloaded);
+        Assert.Equal(remoteTime.ToUnixTimeMilliseconds(), reloaded!.UpdatedAt.ToUnixTimeMilliseconds());
+        Assert.Equal("远端同步更新正文", await repo.ReadNoteContentAsync(reloaded));
+
+        // 3. 验证 DeleteNoteRevisionsAsync 可彻底清空单篇笔记历史快照（启用单篇加密时用）
+        var revsBefore = await repo.GetRevisionsAsync(note.Id);
+        Assert.NotEmpty(revsBefore);
+        await repo.DeleteNoteRevisionsAsync(note.Id);
+        var revsAfter = await repo.GetRevisionsAsync(note.Id);
+        Assert.Empty(revsAfter);
+    }
+
+    [Fact]
+    public void BoundedSearchCache_EnforcesEntryAndCharBudgets_WithLruEviction()
+    {
+        var cache = new BoundedSearchCache(maxEntries: 2, maxTotalChars: 2048);
+        cache.Set("n1", "sha1", "alpha");
+        cache.Set("n2", "sha2", "beta");
+        Assert.Equal(2, cache.Count);
+
+        // 命中 n1 提升至 MRU，再写入 n3 时应淘汰最久未用的 n2
+        Assert.True(cache.TryGet("n1", "sha1", out var hit1));
+        Assert.Equal("alpha", hit1);
+        cache.Set("n3", "sha3", "gamma");
+        Assert.Equal(2, cache.Count);
+        Assert.True(cache.TryGet("n1", "sha1", out _));
+        Assert.False(cache.TryGet("n2", "sha2", out _));
+        Assert.True(cache.TryGet("n3", "sha3", out _));
+
+        // 单篇超大文档（> maxTotalChars / 2）不进入常驻缓存，避免一次清空热点
+        cache.Set("giant", "shag", new string('X', 1500));
+        Assert.False(cache.TryGet("giant", "shag", out _));
+        Assert.Equal(2, cache.Count);
+
+        // SHA 不匹配自动失效；Clear 归零
+        Assert.False(cache.TryGet("n1", "sha_changed", out _));
+        cache.Clear();
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(0, cache.TotalChars);
+    }
+
+    [Fact]
+    public void ThreeWaySync_DetectsClockSkew_FirstSyncConflict_And_EqualTimestampConflict()
+    {
+        var t1 = new DateTimeOffset(2026, 6, 1, 10, 0, 0, TimeSpan.Zero);
+        var t2 = new DateTimeOffset(2026, 6, 1, 11, 0, 0, TimeSpan.Zero);
+
+        // 内容一致
+        Assert.Equal(
+            EncryptedSyncService.ThreeWayResolution.Identical,
+            EncryptedSyncService.EvaluateThreeWaySync("base", "same", "same", t1, t2));
+
+        // 仅本地改动（即使远端时钟偏快，三向基线依然准确判为上传本地）
+        Assert.Equal(
+            EncryptedSyncService.ThreeWayResolution.TakeLocal,
+            EncryptedSyncService.EvaluateThreeWaySync("base", "local_new", "base", t1, t2));
+
+        // 仅远端改动（即使本地时钟偏快，依然准确判为拉取远端）
+        Assert.Equal(
+            EncryptedSyncService.ThreeWayResolution.TakeRemote,
+            EncryptedSyncService.EvaluateThreeWaySync("base", "base", "remote_new", t2, t1));
+
+        // 双端相对基线均有修改 -> 必须保留冲突副本
+        Assert.Equal(
+            EncryptedSyncService.ThreeWayResolution.ConflictTakeRemote,
+            EncryptedSyncService.EvaluateThreeWaySync("base", "local_new", "remote_new", t1, t2));
+
+        // 首次跨端同步（baseSha == null）且时间戳相等但内容不同 -> 必须判冲突并保留副本，绝不静默丢改
+        Assert.Equal(
+            EncryptedSyncService.ThreeWayResolution.ConflictTakeLocal,
+            EncryptedSyncService.EvaluateThreeWaySync(null, "local_a", "remote_b", t1, t1));
+    }
+
+    [Fact]
+    public async Task SyncBaselines_PersistAcrossVaultReload_And_WebDavETagExtraction()
+    {
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+
+        await repo.UpsertSyncBaselinesAsync(new Dictionary<string, string>
+        {
+            ["note-1"] = "sha256_aaa",
+            ["note-2"] = "sha256_bbb"
+        });
+
+        // 重新加载仓储验证 sync_baselines 持久化无损
+        var repo2 = new SqliteVaultRepository(_tempVault);
+        await repo2.InitializeAsync();
+        var loaded = await repo2.GetSyncBaselinesAsync();
+        Assert.Equal("sha256_aaa", loaded["note-1"]);
+        Assert.Equal("sha256_bbb", loaded["note-2"]);
+
+        // 验证 WebDAV ETag 提取（强/弱 ETag）
+        using var resp = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        resp.Headers.TryAddWithoutValidation("ETag", "\"etag-v1-abc\"");
+        Assert.Equal("\"etag-v1-abc\"", WebDavSyncTransport.ExtractNormalizedETag(resp));
+        Assert.False(WebDavSyncTransport.IsWeakETag("\"etag-v1-abc\""));
+        Assert.True(WebDavSyncTransport.IsWeakETag("W/\"weak-etag-1\""));
+    }
+
+    [Fact]
+    public async Task WebDavConditionalWrite_Handles412_WeakETag_IfNoneMatch_And_NoRetryOnUnsafeRedirect()
+    {
+        var requests = new List<(System.Net.Http.HttpMethod Method, string Uri, string? IfMatch, string? IfNoneMatch)>();
+        var handler = new DelegateHttpMessageHandler(req =>
+        {
+            var ifMatch = req.Headers.TryGetValues("If-Match", out var im) ? im.FirstOrDefault() : null;
+            var ifNone = req.Headers.TryGetValues("If-None-Match", out var inm) ? inm.FirstOrDefault() : null;
+            requests.Add((req.Method, req.RequestUri!.ToString(), ifMatch, ifNone));
+
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/meta/new.mke", StringComparison.Ordinal))
+            {
+                if (req.Method == System.Net.Http.HttpMethod.Get)
+                    return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+                var ok = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Created);
+                ok.Headers.TryAddWithoutValidation("ETag", "\"strong-1\"");
+                return ok;
+            }
+            if (path.EndsWith("/meta/weak.mke", StringComparison.Ordinal))
+            {
+                if (req.Method == System.Net.Http.HttpMethod.Get)
+                {
+                    var r = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new System.Net.Http.ByteArrayContent("ok"u8.ToArray())
+                    };
+                    r.Headers.TryAddWithoutValidation("ETag", "W/\"weak-v1\"");
+                    return r;
+                }
+                return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK);
+            }
+            if (path.EndsWith("/meta/conflict.mke", StringComparison.Ordinal))
+            {
+                if (req.Method == System.Net.Http.HttpMethod.Get)
+                {
+                    var r = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new System.Net.Http.ByteArrayContent("old"u8.ToArray())
+                    };
+                    r.Headers.TryAddWithoutValidation("ETag", "\"etag-stale\"");
+                    return r;
+                }
+                return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.PreconditionFailed);
+            }
+            if (path.EndsWith("/meta/evil-redirect", StringComparison.Ordinal))
+            {
+                var redir = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Found);
+                redir.Headers.Location = new Uri("http://evil.external.test/steal");
+                return redir;
+            }
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK);
+        });
+
+        using var transport = new WebDavSyncTransport(
+            "https://nas.local:5006",
+            "/MKNote",
+            "user",
+            "pass",
+            allowSelfSignedLanCert: false,
+            customHandler: handler);
+
+        // 1. 观测 404 后首次条件写必须携带 If-None-Match: *（CQR-05）
+        Assert.Null(await transport.ReadFileAsync("meta/new.mke"));
+        await transport.WriteFileConditionalAsync("meta/new.mke", [1, 2, 3]);
+        Assert.Contains(requests, r => r.Method == System.Net.Http.HttpMethod.Put && r.Uri.EndsWith("/meta/new.mke") && r.IfNoneMatch == "*" && r.IfMatch is null);
+
+        // 2. 弱 ETag（W/"..."）严禁发往强比较 If-Match（CQR-05）
+        Assert.NotNull(await transport.ReadFileAsync("meta/weak.mke"));
+        await transport.WriteFileConditionalAsync("meta/weak.mke", [4, 5]);
+        Assert.Contains(requests, r => r.Method == System.Net.Http.HttpMethod.Put && r.Uri.EndsWith("/meta/weak.mke") && r.IfMatch is null);
+
+        // 3. 强 ETag 携带 If-Match 且遇到 HTTP 412 时抛出 IOException 中止覆写（CQR-05）
+        Assert.NotNull(await transport.ReadFileAsync("meta/conflict.mke"));
+        await Assert.ThrowsAsync<IOException>(() => transport.WriteFileConditionalAsync("meta/conflict.mke", [6, 7]));
+        Assert.Contains(requests, r => r.Method == System.Net.Http.HttpMethod.Put && r.Uri.EndsWith("/meta/conflict.mke") && r.IfMatch == "\"etag-stale\"");
+
+        // 4. 不安全重定向必须一次即阻断，严禁盲目重试 3 次（CQR-19）
+        int before = requests.Count;
+        await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(() => transport.ReadFileAsync("meta/evil-redirect"));
+        Assert.Equal(1, requests.Count - before);
+    }
+
+    [Fact]
+    public void VaultKeyManager_RecoversFromBak_And_RefusesNewKeyWhenVaultDbExists()
+    {
+        var dir = Path.Combine(_tempVault, "powerloss_test");
+        var km1 = VaultKeyManager.LoadOrCreate(dir, isPortableMode: true);
+        var keyPath = Path.Combine(dir, "vault.key");
+        var bakPath = keyPath + ".bak";
+        var dbPath = Path.Combine(dir, "vault.db");
+        File.WriteAllBytes(dbPath, [0x01, 0x02, 0x03, 0x04]);
+
+        // 模拟 FAT32 掉电场景：原子替换中途已写好 vault.key.bak，但主 vault.key 丢失
+        File.Copy(keyPath, bakPath, overwrite: true);
+        Assert.True(File.Exists(bakPath));
+        File.Delete(keyPath);
+
+        // 应自动从 .bak 无损恢复原 VMK（CQR-30）
+        var kmRecovered = VaultKeyManager.LoadOrCreate(dir, isPortableMode: true);
+        Assert.Equal(km1.SqlCipherPasswordHex, kmRecovered.SqlCipherPasswordHex);
+        Assert.True(File.Exists(keyPath));
+
+        // 若 vault.key 与 vault.key.bak 同时缺失但 vault.db 已存在，必须拒绝生成新随机密钥以保护旧库
+        File.Delete(keyPath);
+        File.Delete(bakPath);
+        Assert.Throws<InvalidOperationException>(() => VaultKeyManager.LoadOrCreate(dir, isPortableMode: true));
+    }
+
+    [Fact]
+    public async Task SqliteVaultRepository_RejectsPlaintextDb_And_SameMsRecoveryDoesNotRollback()
+    {
+        // 1. 存在未加密明文 SQLite 头时 InitializeAsync 必须报错拒绝而非静默删库（CQR-24）
+        var plainDir = Path.Combine(_tempVault, "plaintext_guard");
+        Directory.CreateDirectory(plainDir);
+        File.WriteAllBytes(Path.Combine(plainDir, "vault.db"), Encoding.ASCII.GetBytes("SQLite format 3\0" + new string('A', 64)));
+        var plainRepo = new SqliteVaultRepository(plainDir);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plainRepo.InitializeAsync());
+
+        // 2. 崩溃恢复毫秒精度对齐：与库内 UpdatedAt 同毫秒的旧 .mkr 绝不可回滚新正文（CQR-09）
+        var repo = new SqliteVaultRepository(_tempVault);
+        await repo.InitializeAsync();
+        var note = await repo.CreateNoteAsync("精度测试", DocumentFormat.Markdown, null, "最新已提交正文");
+
+        var recoveryDir = Path.Combine(_tempVault, "recovery");
+        Directory.CreateDirectory(recoveryDir);
+        // 构造同毫秒但多了 5000 ticks（0.5ms）的旧草稿，旧代码直接比较 DateTimeOffset 会误回滚
+        var sameMsHigherTicks = DateTimeOffset.FromUnixTimeMilliseconds(note.UpdatedAt.ToUnixTimeMilliseconds()).AddTicks(5000);
+        var staleRec = new CrashRecoveryRecord(note.Id, note.Title, note.DocFormat, "过期同毫秒旧草稿", sameMsHigherTicks);
+        var km = VaultKeyManager.LoadOrCreate(_tempVault, isPortableMode: false);
+        var enc = km.EncryptBlob(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(staleRec));
+        await File.WriteAllBytesAsync(Path.Combine(recoveryDir, $"{note.Id}.mkr"), enc);
+
+        var recovered = await repo.RecoverPendingDirtyNotesAsync();
+        Assert.Empty(recovered);
+        var afterContent = await repo.ReadNoteContentAsync(note);
+        Assert.Equal("最新已提交正文", afterContent);
+    }
+
+    [Fact]
+    public async Task BidirectionalSync_SlowClockRemote_DoesNotBypassThreeWay_And_RemoteMasterUpdatesBaselines()
+    {
+        var vaultA = Path.Combine(_tempVault, "sync_a");
+        var vaultB = Path.Combine(_tempVault, "sync_b");
+        var remoteDir = Path.Combine(_tempVault, "sync_remote");
+        Directory.CreateDirectory(remoteDir);
+
+        var repoA = new SqliteVaultRepository(vaultA);
+        var repoB = new SqliteVaultRepository(vaultB);
+        await repoA.InitializeAsync();
+        await repoB.InitializeAsync();
+
+        var svc = new EncryptedSyncService();
+        var cfgA = new SyncSettings { Provider = "LocalFolder", EndpointUrl = remoteDir, EnableE2EE = true, SyncMode = EncryptedSyncService.ModeBidirectional };
+        var cfgB = new SyncSettings { Provider = "LocalFolder", EndpointUrl = remoteDir, EnableE2EE = true, SyncMode = EncryptedSyncService.ModeRemoteMaster };
+
+        // A 创建并上传初始版本
+        var noteA = await repoA.CreateNoteAsync("跨端基线测试", DocumentFormat.Markdown, null, "v1-initial");
+        await svc.SynchronizeAsync(repoA, cfgA, "", "StrongSyncPass#2026");
+
+        // B 以 RemoteMaster 拉取，验证 ModeRemoteMaster 正确更新 sync_baselines（CQR-04）
+        await svc.SynchronizeAsync(repoB, cfgB, "", "StrongSyncPass#2026");
+        var baselinesB = await repoB.GetSyncBaselinesAsync();
+        Assert.True(baselinesB.ContainsKey(noteA.Id));
+
+        // 模拟 A、B 各自独立修改（即使 B 时钟偏慢，由于远端摘要与 A 基线不一致，A 绝不走 toPushDirect 静默覆写远端）
+        var noteB = (await repoB.GetNoteByIdAsync(noteA.Id))!;
+        await repoB.SaveNoteContentAsync(noteB, "v2-from-B-slow-clock");
+        cfgB.SyncMode = EncryptedSyncService.ModeBidirectional;
+        await svc.SynchronizeAsync(repoB, cfgB, "", "StrongSyncPass#2026");
+
+        await repoA.SaveNoteContentAsync(noteA, "v2-from-A-fast-clock");
+        cfgA.LastSyncTimeUtc = DateTimeOffset.UtcNow.AddHours(2); // 模拟 A 的 lastSync 墙钟快于 B
+        var reportA = await svc.SynchronizeAsync(repoA, cfgA, "", "StrongSyncPass#2026");
+        Assert.True(reportA.ConflictCopiesCreated >= 1);
+    }
+
+    [Fact]
+    public void EditorLocaleDictionary_IncludesExtendedMarkdownToolbarKeys()
+    {
+        foreach (var lang in new[] { "zh-CN", "en-US", "ja-JP" })
+        {
+            var dict = Strings.GetEditorLocaleDictionary(lang);
+            foreach (var key in new[] { "ed_footnote", "ed_deflist", "ed_headingid", "ed_emoji", "ed_linebreak" })
+            {
+                Assert.True(dict.ContainsKey(key), $"Missing key {key} for {lang}");
+                Assert.NotEqual(key, dict[key]);
+            }
+        }
+    }
+
+    private sealed class DelegateHttpMessageHandler(Func<System.Net.Http.HttpRequestMessage, System.Net.Http.HttpResponseMessage> responder)
+        : System.Net.Http.HttpMessageHandler
+    {
+        protected override Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
     }
 
     /// <summary>生成用于单元测试的标准 .mknote 容器二进制文件（.SFDS + MKEN + ZLIB）。</summary>

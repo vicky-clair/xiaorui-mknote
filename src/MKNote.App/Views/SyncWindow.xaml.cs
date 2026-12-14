@@ -18,6 +18,10 @@ public sealed partial class SyncWindow : Window
     private readonly Func<SyncSettings, Task> _onSettingsSaved;
     private readonly Func<Task> _onSyncCompleted;
     private CancellationTokenSource? _activeCts;
+    private bool _isClosed;
+    // 若用户在窗口修改了 EndpointUrl 后仅点击“测试连接”尚未保存，则将新地址的 TOFU 指纹暂存于本窗口实例，绝不覆写旧端点配置（CQR-17）
+    private string? _stagedEndpointUrl;
+    private string? _stagedPinnedCertSha256;
 
     public SyncWindow(
         AppSettings settings,
@@ -37,6 +41,7 @@ public sealed partial class SyncWindow : Window
 
         Closed += (_, _) =>
         {
+            _isClosed = true;
             // 关闭窗口时立即取消进行中的同步/测试请求，避免后台残留传输
             _activeCts?.Cancel();
             _activeCts?.Dispose();
@@ -147,14 +152,31 @@ public sealed partial class SyncWindow : Window
     private SyncSettings CollectSettings()
     {
         var autoMin = (AutoSyncCombo.SelectedItem as ComboBoxItem)?.Tag is string s && int.TryParse(s, out var m) ? m : 0;
+        var endpoint = EndpointBox.Text.Trim();
+        var allowSelfSigned = SelfSignedCertCheck.IsChecked == true;
+        // 仅当服务器地址未变且仍启用局域网自签证书时保留已固定的 TOFU SHA-256 证书指纹（TASK-M1-06 / CQR-17）
+        string pinnedCert = string.Empty;
+        if (allowSelfSigned)
+        {
+            if (!string.IsNullOrEmpty(_stagedPinnedCertSha256) &&
+                string.Equals(endpoint, _stagedEndpointUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                pinnedCert = _stagedPinnedCertSha256;
+            }
+            else if (string.Equals(endpoint, _settings.Sync.EndpointUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                pinnedCert = _settings.Sync.WebDavPinnedCertSha256;
+            }
+        }
         return new SyncSettings
         {
             Provider = SelectedProvider,
-            EndpointUrl = EndpointBox.Text.Trim(),
+            EndpointUrl = endpoint,
             RemotePath = RemotePathBox.Text.Trim(),
             Username = UsernameBox.Text.Trim(),
             ProtectedPasswordBase64 = App.Vault.ProtectSecret(PasswordBox.Password),
-            AllowSelfSignedLanCert = SelfSignedCertCheck.IsChecked == true,
+            AllowSelfSignedLanCert = allowSelfSigned,
+            WebDavPinnedCertSha256 = pinnedCert,
             EnableE2EE = E2eeToggle.IsOn,
             ProtectedE2eePassphraseBase64 = App.Vault.ProtectSecret(E2eePassBox.Password),
             SyncMode = SelectedSyncMode,
@@ -198,19 +220,45 @@ public sealed partial class SyncWindow : Window
                 using var transport = EncryptedSyncService.CreateTransport(cfg, plainPwd);
                 await transport.TestConnectionAsync(ct).ConfigureAwait(false);
             }, ct);
-            SyncStatusText.Text = "✅ 连接成功！已验证远端目录可正常读取与写入。";
+            if (_isClosed) return;
+            if (!string.IsNullOrEmpty(cfg.WebDavPinnedCertSha256))
+            {
+                bool sameSavedEndpoint = string.Equals(cfg.EndpointUrl, _settings.Sync.EndpointUrl, StringComparison.OrdinalIgnoreCase);
+                if (sameSavedEndpoint &&
+                    !string.Equals(cfg.WebDavPinnedCertSha256, _settings.Sync.WebDavPinnedCertSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    _settings.Sync.WebDavPinnedCertSha256 = cfg.WebDavPinnedCertSha256;
+                    await App.Vault.SaveSettingsAsync(_settings);
+                    if (_isClosed) return;
+                    SyncStatusText.Text = $"✅ 连接成功！已首次固定局域网证书指纹（SHA-256: {cfg.WebDavPinnedCertSha256[..12]}…）。";
+                }
+                else if (!sameSavedEndpoint)
+                {
+                    _stagedEndpointUrl = cfg.EndpointUrl;
+                    _stagedPinnedCertSha256 = cfg.WebDavPinnedCertSha256;
+                    SyncStatusText.Text = $"✅ 连接成功！已暂存新地址证书指纹（SHA-256: {cfg.WebDavPinnedCertSha256[..12]}…），点击保存后生效。";
+                }
+                else
+                {
+                    SyncStatusText.Text = "✅ 连接成功！已验证远端目录可正常读取与写入。";
+                }
+            }
+            else
+            {
+                SyncStatusText.Text = "✅ 连接成功！已验证远端目录可正常读取与写入。";
+            }
         }
         catch (OperationCanceledException)
         {
-            SyncStatusText.Text = "⚠️ 已取消连接测试。";
+            if (!_isClosed) SyncStatusText.Text = "⚠️ 已取消连接测试。";
         }
         catch (Exception ex)
         {
-            SyncStatusText.Text = $"❌ 连接失败：{FormatExceptionMessage(ex)}";
+            if (!_isClosed) SyncStatusText.Text = $"❌ 连接失败：{FormatExceptionMessage(ex)}";
         }
         finally
         {
-            SetBusy(false);
+            if (!_isClosed) SetBusy(false);
         }
     }
 
@@ -234,6 +282,12 @@ public sealed partial class SyncWindow : Window
                 return;
         }
 
+        if (!await App.SyncLock.WaitAsync(0))
+        {
+            SyncStatusText.Text = "⏳ 后台已有同步任务正在执行，请稍候再试。";
+            return;
+        }
+
         var plainPwd = PasswordBox.Password;
         var e2eePass = E2eePassBox.Password;
         _activeCts?.Dispose();
@@ -248,7 +302,7 @@ public sealed partial class SyncWindow : Window
             {
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (_activeCts is null) return;
+                    if (_isClosed || _activeCts is null) return;
                     SyncStatusText.Text = info.Message;
                     SyncProgress.IsIndeterminate = info.IsIndeterminate;
                     if (!info.IsIndeterminate && info.Total > 0)
@@ -287,19 +341,23 @@ public sealed partial class SyncWindow : Window
             await _onSettingsSaved(cfg);
             await _onSyncCompleted();
 
-            SyncStatusText.Text = $"✅ 同步完成（{report.CompletedAtUtc.LocalDateTime:HH:mm:ss}，耗时 {report.ElapsedSeconds:0.0}s）：{cfg.LastSyncSummary}";
+            if (!_isClosed)
+                SyncStatusText.Text = $"✅ 同步完成（{report.CompletedAtUtc.LocalDateTime:HH:mm:ss}，耗时 {report.ElapsedSeconds:0.0}s）：{cfg.LastSyncSummary}";
         }
         catch (OperationCanceledException)
         {
-            SyncStatusText.Text = "⚠️ 已取消同步（已上传的文件不会丢失，下次同步将自动增量续传）。";
+            if (!_isClosed)
+                SyncStatusText.Text = "⚠️ 已取消同步（已上传的文件不会丢失，下次同步将自动增量续传）。";
         }
         catch (Exception ex)
         {
-            SyncStatusText.Text = $"❌ 同步失败：{FormatExceptionMessage(ex)}";
+            if (!_isClosed)
+                SyncStatusText.Text = $"❌ 同步失败：{FormatExceptionMessage(ex)}";
         }
         finally
         {
-            SetBusy(false);
+            App.SyncLock.Release();
+            if (!_isClosed) SetBusy(false);
         }
     }
 
